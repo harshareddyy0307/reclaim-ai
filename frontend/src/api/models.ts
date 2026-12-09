@@ -1,0 +1,172 @@
+export interface User {
+  id: string;
+  name: string;
+  email: string;
+  role: "user" | "admin";
+}
+export const categories = [
+  "Accessories",
+  "Bags",
+  "Clothing",
+  "Documents",
+  "Electronics",
+  "Keys",
+  "Other",
+] as const;
+export type Category = (typeof categories)[number];
+export type ReportKind = "lost" | "found";
+export interface EventEntry {
+  label: string;
+  at: string;
+}
+export interface PublicReport {
+  id: string;
+  kind: ReportKind;
+  name: string;
+  category: Category;
+  brand: string;
+  colour: string;
+  description: string;
+  campus: string;
+  building: string;
+  location: string;
+  date: string;
+  time: string;
+  imageUrl: string | null;
+  status: string;
+  createdAt: string;
+  timeline: EventEntry[];
+}
+export interface LostReport extends PublicReport {
+  kind: "lost";
+}
+export interface FoundReport extends PublicReport {
+  kind: "found";
+}
+export interface ImageAnalysis {
+  status: "queued" | "processing" | "completed" | "failed";
+  id: string;
+  suggestions?: Partial<
+    Pick<PublicReport, "name" | "category" | "colour" | "brand" | "description">
+  >;
+  message?: string;
+}
+export interface MatchExplanation {
+  reasons: string[];
+  missingEvidence: string[];
+}
+export interface Match {
+  id: string;
+  lost: LostReport;
+  found: FoundReport;
+  score: number;
+  strength: "strong" | "potential" | "weak";
+  status: string;
+  createdAt: string;
+  metrics: {
+    image: number;
+    description: number;
+    location: number;
+    timestamp: number;
+  };
+  explanation: MatchExplanation;
+}
+export interface VerificationQuestion {
+  id: string;
+  prompt: string;
+}
+export type ClaimStatus =
+  "pending" | "submitted" | "under_review" | "approved" | "rejected";
+export interface OwnershipClaim {
+  id: string;
+  matchId: string;
+  itemName: string;
+  status: ClaimStatus;
+  questions: VerificationQuestion[];
+  updatedAt: string;
+}
+export interface Notification {
+  id: string;
+  kind: "match" | "verification" | "recovery";
+  title: string;
+  body: string;
+  reportId: string;
+  at: string;
+  read: boolean;
+}
+export const recoverySteps = [
+  "Report submitted",
+  "Match identified",
+  "Verification submitted",
+  "Claim approved",
+  "Handover ready",
+  "Item returned",
+] as const;
+export interface Recovery {
+  id: string;
+  itemName: string;
+  collectionStatus: string;
+  events: EventEntry[];
+  handover?: { instructions: string; code: string; expiresAt: string };
+}
+export const agentNames = [
+  "Intake Agent",
+  "Vision Intelligence Agent",
+  "Matching Detective Agent",
+  "Ownership Verification Agent",
+  "Notification Agent",
+  "Recovery Coordination Agent",
+] as const;
+export interface AgentExecution {
+  id: string;
+  agent: (typeof agentNames)[number];
+  workflowId: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  task: string;
+  startedAt: string;
+  durationMs: number | null;
+  retryStatus: string;
+  progress: number;
+}
+export interface DashboardStatistics {
+  activeReports: number;
+  potentialMatches: number;
+  pendingVerification: number;
+  recoveredItems: number;
+}
+export interface Dashboard {
+  statistics: DashboardStatistics;
+  activity: EventEntry[];
+  notifications: Notification[];
+  reports: PublicReport[];
+}
+export interface Page<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+export interface AdminRecord {
+  id: string;
+  title: string;
+  category: string;
+  status: string;
+  updatedAt: string;
+  actions: { id: string; label: string }[];
+}
+export interface AdminDetail extends AdminRecord {
+  summary: string;
+  details: { label: string; value: string }[];
+  history: EventEntry[];
+}
+export interface AdminStatistics {
+  reports: number;
+  openClaims: number;
+  awaitingRecovery: number;
+  disputes: number;
+  byCategory: { label: string; count: number }[];
+}
+export interface Settings {
+  matchAlerts: boolean;
+  recoveryAlerts: boolean;
+}

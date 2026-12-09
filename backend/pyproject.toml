@@ -1,0 +1,14 @@
+[project]
+name = "reclaimai-backend"
+version = "1.0.0"
+description = "ReclaimAI multi-agent lost and found backend"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["tests/*", "app/storage/firestore_repo.py"]

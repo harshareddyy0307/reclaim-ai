@@ -1,0 +1,38 @@
+# Dependencies & virtual environments
+node_modules/
+frontend/node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build outputs & caches
+dist/
+frontend/dist/
+coverage/
+htmlcov/
+.coverage
+.coverage.*
+.pytest_cache/
+.vite/
+*.tsbuildinfo
+
+# Local databases, uploaded media & test artifacts
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+playwright-report/
+test-results/
+*.log
+
+# Environment & credentials
+.env*
+!.env.example
+!frontend/.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+.DS_Store
