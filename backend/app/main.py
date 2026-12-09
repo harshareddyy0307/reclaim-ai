@@ -98,17 +98,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     settings = custom_settings or get_settings()
     configure_logging(settings.log_format, settings.log_level)
     metrics = OperationalMetrics()
+    repo = create_repository(settings)
+    media_store = create_media_storage(settings)
+    orchestrator = WorkflowOrchestrator(repo, media_store, settings, metrics=metrics)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        repo = create_repository(settings)
-        media_store = create_media_storage(settings)
-        orchestrator = WorkflowOrchestrator(repo, media_store, settings, metrics=metrics)
-        app.state.settings = settings
-        app.state.repo = repo
-        app.state.media = media_store
-        app.state.orchestrator = orchestrator
-        app.state.metrics = metrics
         yield
         if hasattr(repo, "close"):
             repo.close()
@@ -121,6 +116,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         openapi_url="/api/openapi.json" if settings.environment != "production" else None,
         lifespan=lifespan,
     )
+    app.state.settings = settings
+    app.state.repo = repo
+    app.state.media = media_store
+    app.state.orchestrator = orchestrator
+    app.state.metrics = metrics
 
     if settings.cors_origins_list:
         app.add_middleware(

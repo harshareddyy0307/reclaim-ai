@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import threading
@@ -262,11 +263,17 @@ def verify_csrf_and_origin(request: Request, settings: Settings) -> None:
     if candidate:
         norm = candidate.rstrip("/")
         host_header = request.headers.get("host", "")
+        fwd_host = request.headers.get("x-forwarded-host", "")
         scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
-        same_origin = f"{scheme}://{host_header}".rstrip("/") if host_header else ""
         allowed = set(settings.trusted_origins_set)
-        if same_origin:
-            allowed.add(same_origin)
+        if host_header:
+            allowed.add(f"{scheme}://{host_header}".rstrip("/"))
+        if fwd_host:
+            allowed.add(f"{scheme}://{fwd_host.split(',')[0].strip()}".rstrip("/"))
+        for env_host in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+            val = os.environ.get(env_host, "").strip()
+            if val:
+                allowed.add(f"https://{val}".rstrip("/"))
         for cors_origin in settings.cors_origins_list:
             allowed.add(cors_origin.rstrip("/"))
         # Allow TestClient / localhost origins in test mode

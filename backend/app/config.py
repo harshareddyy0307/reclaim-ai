@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -125,5 +126,16 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return cached application settings."""
-    return Settings()
+    """Return cached application settings with safe Vercel serverless defaults."""
+    s = Settings()
+    if os.environ.get("VERCEL") == "1":
+        updates: dict[str, object] = {}
+        if s.sqlite_path == "./data/reclaim.db":
+            updates["sqlite_path"] = "/tmp/reclaim.db"
+        if s.local_media_dir == "./data/uploads":
+            updates["local_media_dir"] = "/tmp/uploads"
+        if "COOKIE_SECURE" not in os.environ:
+            updates["cookie_secure"] = True
+        if updates:
+            s = s.model_copy(update=updates)
+    return s

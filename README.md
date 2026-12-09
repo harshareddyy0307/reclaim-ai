@@ -174,6 +174,28 @@ npm run test:e2e
 
 ---
 
+## Vercel Automatic Deployment (GitHub Integration)
+
+ReclaimAI is configured for zero-config Vercel Git deployment via [vercel.json](vercel.json), [api/index.py](api/index.py), and root [requirements.txt](requirements.txt):
+
+- **Production Branch**: `main`
+- **Root Directory**: `./` (project root)
+- **Framework Preset**: `Other` (uses [vercel.json](vercel.json))
+- **Install Command**: `cd frontend && npm ci`
+- **Build Command**: `cd frontend && npm run build`
+- **Output Directory**: `frontend/dist`
+- **Rewrites**: `/api/(.*)` routes to `/api/index` (Python FastAPI); all SPA routes rewrite to `/index.html` for refresh & deep-link support.
+- **Required Server-Side Vercel Environment Variables**:
+  - `ENVIRONMENT=production`
+  - `COOKIE_SECURE=true`
+  - `SECRET_KEY` (32+ random characters)
+  - `GEMINI_API_KEY` (Google Gemini API key)
+  - `STORAGE_BACKEND=firestore`, `FIRESTORE_PROJECT_ID`, and `GOOGLE_APPLICATION_CREDENTIALS_JSON` / service account configuration (or external persistent DB — do not rely on Vercel `/tmp` for persistent data)
+  - `MEDIA_BACKEND=gcs`, `GCS_BUCKET_NAME`
+  - `AUTH_MODE=firebase`, `FIREBASE_PROJECT_ID`, `FIREBASE_WEB_API_KEY`, `FIREBASE_AUTH_DOMAIN`, `ALLOW_LOCAL_DEV_ACCOUNTS=false`
+
+---
+
 ## Google Cloud Run Deployment Instructions
 
 The multi-stage [Dockerfile](Dockerfile) builds `frontend/dist` and serves it alongside FastAPI on `0.0.0.0:${PORT:-8080}` as a non-root user.
