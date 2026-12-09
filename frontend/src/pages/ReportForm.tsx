@@ -303,7 +303,14 @@ export default function ReportForm({ kind }: { kind: ReportKind }) {
           <>
             {step === 0 && (
               <details className="nested-panel">
-                <summary>
+                <summary
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                    cursor: "pointer",
+                  }}
+                >
                   <Sparkles size={16} /> <b>{t(lang, "detectiveTitle")}</b>
                 </summary>
                 <p>{t(lang, "detectiveHelp")}</p>
