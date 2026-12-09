@@ -81,7 +81,6 @@ class SQLiteRepository:
             privacy_consent_at TEXT,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_users_org ON users(org_id);
 
         CREATE TABLE IF NOT EXISTS sessions (
             token_hash TEXT PRIMARY KEY,
@@ -300,6 +299,7 @@ class SQLiteRepository:
 
             self._conn.executescript(
                 """
+                CREATE INDEX IF NOT EXISTS idx_users_org ON users(org_id);
                 CREATE INDEX IF NOT EXISTS idx_reports_org_kind_status_cat ON reports(org_id, kind, status, category, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(org_id, user_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_reports_dup ON reports(org_id, user_id, kind, name_norm, date);
