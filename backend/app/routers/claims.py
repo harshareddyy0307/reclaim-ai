@@ -20,7 +20,12 @@ from app.dependencies import (
 from app.models.schemas import CreateClaimRequest, OwnershipClaimOut, PageOut, UserOut
 from app.services.orchestrator import WorkflowOrchestrator
 from app.storage.base import ConflictError, Repository
-from app.storage.media import ImageValidationError, ProcessedImage, validate_and_sanitize_image
+from app.storage.media import (
+    ImageValidationError,
+    ProcessedImage,
+    read_upload_bounded,
+    validate_and_sanitize_image,
+)
 
 router = APIRouter(tags=["claims"])
 
@@ -120,10 +125,18 @@ async def submit_claim(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "forbidden", "message": "You cannot submit answers for another member's claim."},
         )
-    if claim["status"] != "pending":
+    if claim["status"] not in ("pending", "needs_more_info"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "already_submitted", "message": "This claim has already been submitted."},
+        )
+    if int(claim.get("attempt_count", 0)) >= int(claim.get("max_attempts", 3)):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "verification_locked",
+                "message": "Maximum verification attempts exceeded. A human administrator must review this claim.",
+            },
         )
 
     form = await request.form()
@@ -134,12 +147,12 @@ async def submit_claim(
         val = str(raw_ans).strip() if raw_ans is not None else ""
         if not val:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"code": "validation_failed", "message": "Answer every verification question."},
             )
         if len(val) > 2000:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"code": "validation_failed", "message": "Answers must be 2,000 characters or fewer."},
             )
         answers[qid] = val
@@ -150,27 +163,27 @@ async def submit_claim(
     ]
     if extra_answer_keys:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "invalid_question_set", "message": "Submitted question IDs do not match active set."},
         )
 
     processed_proof: Optional[ProcessedImage] = None
     proof_field = form.get("proof")
     if proof_field is not None and hasattr(proof_field, "read"):
-        raw_proof = await proof_field.read()
-        if raw_proof:
-            try:
+        try:
+            raw_proof = await read_upload_bounded(proof_field, settings.max_upload_bytes)
+            if raw_proof:
                 processed_proof = validate_and_sanitize_image(
                     raw_proof,
                     max_bytes=settings.max_upload_bytes,
                     max_dimension=settings.max_image_dimension,
                     normalized_max_dimension=settings.normalized_image_max_dimension,
                 )
-            except ImageValidationError as exc:
-                raise HTTPException(
-                    status_code=exc.status_code,
-                    detail={"code": exc.code, "message": exc.message},
-                ) from exc
+        except ImageValidationError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
 
     try:
         updated = await orchestrator.submit_claim(

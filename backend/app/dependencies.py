@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from fastapi import Depends, HTTPException, Request, status
 
+from app.agents.recovery import build_qr_payload
 from app.config import Settings
 from app.models.schemas import (
     EventEntry,
@@ -204,17 +205,22 @@ def to_match_out(match: dict[str, Any], repo: Repository) -> MatchOut:
 
 
 def to_claim_out(claim: dict[str, Any]) -> OwnershipClaimOut:
+    active = claim["status"] in ("pending", "needs_more_info")
     questions = (
         [VerificationQuestionOut(id=q["id"], prompt=q["prompt"]) for q in claim.get("questions", [])]
-        if claim["status"] == "pending"
+        if active
         else []
     )
+    eval_meta = claim.get("evaluation") or {}
     return OwnershipClaimOut(
         id=claim["id"],
         matchId=claim["match_id"],
         itemName=claim["item_name"],
         status=claim["status"],
         questions=questions,
+        attemptCount=int(claim.get("attempt_count", 0)),
+        maxAttempts=int(claim.get("max_attempts", 3)),
+        adaptiveNotice=eval_meta.get("adaptive_notice") if active else None,
         updatedAt=claim["updated_at"],
     )
 
@@ -247,8 +253,9 @@ def to_recovery_out(rec: dict[str, Any], current_user_id: str, settings: Setting
                 if raw_code:
                     handover = HandoverOut(
                         instructions=rec.get("handover_instructions")
-                        or "Present this code and photo ID at the campus Lost & Found desk.",
+                        or "Present this QR token or collection code and photo ID at the campus Lost & Found desk.",
                         code=raw_code,
+                        qrPayload=build_qr_payload(rec["id"], raw_code, rec["handover_expires_at"], settings.secret_key),
                         expiresAt=rec["handover_expires_at"],
                     )
         except Exception:

@@ -43,6 +43,7 @@ class VerificationEvalOutput:
     suspicion_reason: str
     summary: str
     retry_status: str
+    insufficient_evidence: bool = False
     flags: list[str] = field(default_factory=list)
 
 
@@ -101,6 +102,36 @@ class OwnershipVerificationAgent:
             private_reference=private_reference,
             retry_status=retry_status,
         )
+
+    def generate_followup_questions(
+        self,
+        *,
+        found_report: dict[str, Any],
+        attempt_number: int,
+    ) -> list[dict[str, str]]:
+        """Generate adaptive follow-up questions without revealing confidential characteristics."""
+        clue_tokens = {
+            w.lower()
+            for w in (
+                (found_report.get("private_features") or "") + " " + (found_report.get("private_marks") or "")
+            ).split()
+            if len(w) >= 5
+        }
+        candidates = [
+            {
+                "id": f"fup{attempt_number}_1",
+                "prompt": "Provide a concrete identifying mark, serial prefix, wallpaper, receipt, or unique content.",
+            },
+            {
+                "id": f"fup{attempt_number}_2",
+                "prompt": "State the approximate purchase timeframe, protective cover style, or secondary item attached.",
+            },
+        ]
+        safe: list[dict[str, str]] = []
+        for q in candidates:
+            if not any(tok in q["prompt"].lower() for tok in clue_tokens):
+                safe.append(q)
+        return safe or candidates
 
     async def evaluate_submission(self, payload: VerificationEvalInput) -> VerificationEvalOutput:
         flags: list[str] = []
@@ -175,6 +206,7 @@ class OwnershipVerificationAgent:
             retry_status = gemini_res.retry_status
 
         dedup_flags = list(dict.fromkeys(flags))
+        insufficient = bool(clue_tokens and overlap_ratio == 0.0 and not payload.has_proof)
         return VerificationEvalOutput(
             recommendation=recommendation,
             confidence=confidence,
@@ -182,5 +214,6 @@ class OwnershipVerificationAgent:
             suspicion_reason="; ".join(dedup_flags),
             summary=summary,
             retry_status=retry_status,
+            insufficient_evidence=insufficient,
             flags=dedup_flags,
         )

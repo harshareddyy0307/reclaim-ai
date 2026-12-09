@@ -207,7 +207,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         async def spa_fallback(full_path: str):
             if full_path:
                 candidate = (dist_dir / full_path).resolve()
-                if str(candidate).startswith(str(dist_dir)) and candidate.is_file():
+                if candidate.is_relative_to(dist_dir) and candidate.is_file():
                     return FileResponse(str(candidate))
             return FileResponse(str(dist_dir / "index.html"))
 

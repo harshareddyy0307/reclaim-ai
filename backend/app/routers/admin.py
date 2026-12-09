@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from app.config import Settings
 from app.dependencies import (
     assert_same_org,
     enforce_csrf,
     enforce_rate_limit,
+    get_app_settings,
+    get_metrics,
     get_orchestrator,
     get_repo,
     require_admin,
@@ -22,10 +26,14 @@ from app.models.schemas import (
     AdminRecordOut,
     AdminStatisticsOut,
     EventEntry,
+    MatchFeedbackRequest,
     UserOut,
 )
-from app.security import redact_sensitive, sanitize_text, utc_iso
+from app.observability import OperationalMetrics
+from app.security import redact_sensitive, sanitize_text, utc_iso, utc_now
+from app.services.evaluation import compute_feedback_intelligence
 from app.services.orchestrator import WorkflowOrchestrator
+from app.services.quality_centre import build_quality_report
 from app.storage.base import ConflictError, Repository
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -33,8 +41,8 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 _SECTION_STATUSES: dict[str, list[str]] = {
     "reports": ["open", "under_moderation", "matched", "recovery_pending", "returned", "archived"],
     "matches": ["open", "under_review", "closed"],
-    "claims": ["pending", "submitted", "under_review", "approved", "rejected"],
-    "suspicious": ["pending", "submitted", "under_review", "approved", "rejected"],
+    "claims": ["pending", "needs_more_info", "submitted", "under_review", "approved", "rejected"],
+    "suspicious": ["pending", "needs_more_info", "submitted", "under_review", "approved", "rejected"],
     "recoveries": [
         "Awaiting verification",
         "Verification under review",
@@ -86,6 +94,11 @@ def _claim_actions(c: dict[str, Any], suspicious_view: bool = False) -> list[Adm
             AdminActionItem(id="approve", label="Approve claim"),
             AdminActionItem(id="reject", label="Reject claim"),
         ]
+    if c["status"] == "needs_more_info":
+        return [
+            AdminActionItem(id="approve", label="Approve claim"),
+            AdminActionItem(id="reject", label="Reject claim"),
+        ]
     if c["status"] == "pending":
         return [AdminActionItem(id="reject", label="Reject claim")]
     return []
@@ -115,6 +128,52 @@ def get_admin_statistics(
     repo: Repository = Depends(get_repo),
 ) -> AdminStatisticsOut:
     return AdminStatisticsOut(**repo.get_admin_statistics(admin.orgId))
+
+
+@router.get("/feedback-intelligence")
+def get_feedback_intelligence(
+    admin: UserOut = Depends(require_admin),
+    settings: Settings = Depends(get_app_settings),
+    repo: Repository = Depends(get_repo),
+) -> dict[str, Any]:
+    """Return measured match/claim outcome analytics and synthetic benchmark comparisons."""
+    return compute_feedback_intelligence(repo, admin.orgId, settings)
+
+
+@router.post(
+    "/matches/{match_id}/feedback",
+    dependencies=[Depends(enforce_csrf), Depends(enforce_rate_limit("admin_action", 40))],
+)
+def record_match_feedback(
+    match_id: str,
+    payload: MatchFeedbackRequest,
+    admin: UserOut = Depends(require_admin),
+    repo: Repository = Depends(get_repo),
+) -> dict[str, Any]:
+    m = repo.get_match(match_id)
+    if not m:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Match not found."})
+    assert_same_org(m, admin)
+    updated = repo.update_match(
+        match_id,
+        {
+            "feedback_outcome": payload.outcome,
+            "feedback_note": sanitize_text(payload.note or "", 300),
+            "updated_at": utc_iso(),
+        },
+    )
+    return {"id": updated["id"], "feedbackOutcome": updated.get("feedback_outcome")}
+
+
+@router.get("/quality-centre")
+def get_quality_centre(
+    admin: UserOut = Depends(require_admin),
+    settings: Settings = Depends(get_app_settings),
+    repo: Repository = Depends(get_repo),
+    metrics: OperationalMetrics = Depends(get_metrics),
+) -> dict[str, Any]:
+    """Admin-only Engineering Quality Centre aggregating verified metrics and live telemetry."""
+    return build_quality_report(settings=settings, repo=repo, metrics=metrics, org_id=admin.orgId)
 
 
 @router.get("/{section}")
@@ -220,13 +279,11 @@ def list_admin_section(
         rows, total = repo.list_recoveries(
             org_id=admin.orgId,
             dispute_only=True,
+            dispute_status=status_filter,
             q=q,
             page=page,
             page_size=page_size,
         )
-        if status_filter:
-            rows = [r for r in rows if r.get("dispute_status") == status_filter]
-            total = len(rows)
         for r in rows:
             acts = (
                 [AdminActionItem(id="resolve_dispute", label="Resolve dispute")]
@@ -340,16 +397,38 @@ def get_admin_detail(
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Claim not found."})
         assert_same_org(c, admin)
         ev = c.get("evaluation") or {}
+        fraud_indicators = ev.get("fraud_indicators") or []
         details = [
             AdminDetailField(label="Match ID", value=c["match_id"]),
             AdminDetailField(label="AI recommendation", value=str(ev.get("recommendation", "Pending submission"))),
+            AdminDetailField(
+                label="Fraud risk score",
+                value=f"{ev.get('fraud_risk_score', 0)}/100 ({ev.get('fraud_risk_level', 'low')})",
+            ),
+            AdminDetailField(
+                label="Verification attempts",
+                value=f"{c.get('attempt_count', 0)} of {c.get('max_attempts', 3)}",
+            ),
             AdminDetailField(label="Suspicious flag", value=c.get("suspicion_reason") or "None"),
             AdminDetailField(label="Supporting proof", value="Uploaded (private)" if c.get("proof_key") else "None"),
         ]
+        for ind in fraud_indicators:
+            details.append(
+                AdminDetailField(
+                    label=f"Risk indicator ({ind.get('severity', 'medium')})",
+                    value=str(ind.get("detail", "")),
+                )
+            )
         if c.get("answers"):
+            seen_qids: set[str] = set()
             for q in c.get("questions", []):
-                ans_val = c["answers"].get(q["id"], "")
-                details.append(AdminDetailField(label=f"Claimant answer ({q['id']})", value=ans_val))
+                qid = q["id"]
+                seen_qids.add(qid)
+                if qid in c["answers"]:
+                    details.append(AdminDetailField(label=f"Claimant answer ({qid})", value=c["answers"][qid]))
+            for qid, ans_val in c["answers"].items():
+                if qid not in seen_qids:
+                    details.append(AdminDetailField(label=f"Claimant answer ({qid})", value=str(ans_val)))
         return AdminDetailOut(
             id=c["id"],
             title=c["item_name"],
@@ -367,13 +446,18 @@ def get_admin_detail(
         if not r:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Recovery not found."})
         assert_same_org(r, admin)
+        dispute_acts = (
+            [AdminActionItem(id="resolve_dispute", label="Resolve dispute")]
+            if section == "disputes" and r.get("dispute_status") == "open"
+            else []
+        )
         return AdminDetailOut(
             id=r["id"],
             title=r["item_name"],
             category="Dispute" if section == "disputes" else "Recovery",
             status=r.get("dispute_status", "none") if section == "disputes" else r["collection_status"],
             updatedAt=r["updated_at"],
-            actions=_recovery_actions(r) if section == "recoveries" else [],
+            actions=_recovery_actions(r) if section == "recoveries" else dispute_acts,
             summary=r.get("dispute_reason") or f"Collection status: {r['collection_status']}",
             details=[
                 AdminDetailField(label="Collection status", value=r["collection_status"]),
@@ -454,7 +538,7 @@ def perform_admin_action(
                 raise ConflictError("Match cannot be closed.")
             updated = repo.update_match(
                 record_id,
-                {"status": "closed", "updated_at": now},
+                {"status": "closed", "feedback_outcome": "rejected", "feedback_note": sanitize_text(payload.note or "Closed by administrator", 300), "updated_at": now},
                 expected_updated_at=payload.expectedUpdatedAt,
             )
             return {"status": updated["status"]}
@@ -507,13 +591,24 @@ def perform_admin_action(
                 )
                 return {"status": updated["collection_status"]}
             if payload.action == "resolve_dispute":
+                restored_status = "Awaiting verification"
+                if rec.get("handover_redeemed_at"):
+                    restored_status = "Item returned"
+                elif rec.get("handover_code_hash"):
+                    exp_raw = rec.get("handover_expires_at")
+                    is_expired = False
+                    if exp_raw:
+                        try:
+                            exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                            is_expired = utc_now() > exp_dt
+                        except Exception:
+                            is_expired = False
+                    restored_status = "Handover expired" if is_expired else "Handover ready"
                 updated = repo.update_recovery(
                     record_id,
                     {
                         "dispute_status": "resolved",
-                        "collection_status": "Handover ready"
-                        if rec.get("handover_code_hash") and not rec.get("handover_redeemed_at")
-                        else "Awaiting verification",
+                        "collection_status": restored_status,
                         "updated_at": now,
                     },
                     expected_updated_at=payload.expectedUpdatedAt,

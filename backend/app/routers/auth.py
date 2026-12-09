@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import html
+import json
 import secrets
 import uuid
 from datetime import timedelta
@@ -187,6 +188,8 @@ def login_page(
             "authDomain": settings.firebase_auth_domain or f"{settings.firebase_project_id}.firebaseapp.com",
             "projectId": settings.firebase_project_id,
         }
+        fb_config_json = json.dumps(fb_config).replace("<", "\\u003c")
+        safe_target_json = json.dumps(safe_target).replace("<", "\\u003c")
         html_body = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -219,7 +222,7 @@ def login_page(
   <script type="module">
     import {{ initializeApp }} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
     import {{ getAuth, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword }} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
-    const app = initializeApp({fb_config});
+    const app = initializeApp({fb_config_json});
     const auth = getAuth(app);
     const err = document.getElementById("err");
     async function exchange(user) {{
@@ -227,7 +230,7 @@ def login_page(
       const res = await fetch("/api/auth/firebase", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json", "X-Reclaim-Request": "1" }},
-        body: JSON.stringify({{ idToken, returnTo: {safe_target!r} }}),
+        body: JSON.stringify({{ idToken, returnTo: {safe_target_json} }}),
       }});
       if (!res.ok) {{
         const data = await res.json().catch(() => ({{}}));
@@ -253,6 +256,12 @@ def login_page(
 </html>"""
         resp = HTMLResponse(html_body)
         resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline' https://www.gstatic.com/firebasejs/; "
+            "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        )
         return resp
 
     _seed_local_dev_users(repo, settings)
@@ -311,6 +320,10 @@ def login_page(
         path="/api/auth/login",
     )
     resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
     return resp
 
 

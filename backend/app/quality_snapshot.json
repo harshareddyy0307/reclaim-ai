@@ -1,0 +1,37 @@
+{
+  "capturedAt": "2026-12-09T14:28:41+05:30",
+  "codeQuality": {
+    "eslintErrors": 0,
+    "prettierIssues": 0,
+    "typeScriptErrors": 0,
+    "viteProductionBuild": "passed"
+  },
+  "security": {
+    "npmProdAuditVulnerabilities": 0,
+    "npmDevOnlyAdvisories": 3,
+    "mockLeakInProdBundle": false
+  },
+  "efficiency": {
+    "loadTestConcurrency": 40,
+    "loadTestSeededReports": 120,
+    "loadTestP50Ms": 54.85,
+    "loadTestP95Ms": 709.90,
+    "loadTestP99Ms": 791.66,
+    "loadTestThroughputRps": 28.6,
+    "loadTestErrorRate": "0%"
+  },
+  "testing": {
+    "pytestPassed": 45,
+    "pytestFailed": 0,
+    "backendStatementCoverage": "91% (excluding firestore_repo.py)",
+    "vitestPassed": 12,
+    "playwrightBrowserWorkflowPassed": true,
+    "playwrightFullstackE2ePassed": true
+  },
+  "accessibility": {
+    "demoAxeAudits": 16,
+    "fullstackE2eAxeAudits": 15,
+    "wcag22AaViolations": 0,
+    "mobile320pxOverflow": false
+  }
+}

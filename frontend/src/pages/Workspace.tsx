@@ -32,6 +32,12 @@ import {
 import { useAction, useResource } from "../api/hooks";
 import { ApiError, post } from "../api/client";
 import type { User } from "../api/models";
+import {
+  languages,
+  setAppLanguage,
+  useLanguage,
+  type AppLanguage,
+} from "../i18n";
 import { Brand, ThemeToggle, Problem, Loading } from "../components/ui";
 const Dashboard = lazy(() => import("./Dashboard")),
   ReportForm = lazy(() => import("./ReportForm")),
@@ -66,6 +72,8 @@ const adminNav = [
   ["Agent logs", "/admin/executions", ClipboardList],
   ["Analytics", "/admin/analytics", ChartColumn],
   ["Locations & policy", "/admin/locations", ShieldCheck],
+  ["Feedback intelligence", "/admin/feedback", GitCompareArrows],
+  ["Quality centre", "/admin/quality", Workflow],
 ] as const;
 function Frame({
   user,
@@ -80,6 +88,7 @@ function Frame({
   const navigate = useNavigate(),
     action = useAction();
   const loc = useLocation();
+  const lang = useLanguage();
   const items = admin ? adminNav : memberNav;
   const unread = useResource<{ unread: number }>(
     admin ? null : "/notifications/unread-count",
@@ -165,6 +174,22 @@ function Frame({
             {admin ? "Administration" : "Investigation workspace"}
           </span>
           <div>
+            <select
+              aria-label="Interface language"
+              value={lang}
+              onChange={(e) => setAppLanguage(e.target.value as AppLanguage)}
+              style={{
+                minHeight: "34px",
+                padding: "4px 8px",
+                borderRadius: "6px",
+              }}
+            >
+              {languages.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
             <ThemeToggle />
             <span className="avatar" aria-hidden="true">
               {user.name.charAt(0)}

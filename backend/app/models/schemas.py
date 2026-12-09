@@ -27,7 +27,7 @@ VALID_CATEGORIES: tuple[str, ...] = (
 )
 
 ReportKind = Literal["lost", "found"]
-ClaimStatus = Literal["pending", "submitted", "under_review", "approved", "rejected"]
+ClaimStatus = Literal["pending", "needs_more_info", "submitted", "under_review", "approved", "rejected"]
 AnalysisStatus = Literal["queued", "processing", "completed", "failed"]
 MatchStrength = Literal["strong", "potential", "weak"]
 NotificationKind = Literal["match", "verification", "recovery"]
@@ -47,6 +47,7 @@ AGENT_NAMES: tuple[str, ...] = (
     "Vision Intelligence Agent",
     "Matching Detective Agent",
     "Ownership Verification Agent",
+    "Fraud Detection Agent",
     "Notification Agent",
     "Recovery Coordination Agent",
 )
@@ -226,6 +227,9 @@ class OwnershipClaimOut(BaseModel):
     itemName: str
     status: ClaimStatus
     questions: list[VerificationQuestionOut] = Field(default_factory=list)
+    attemptCount: int = 0
+    maxAttempts: int = 3
+    adaptiveNotice: Optional[str] = None
     updatedAt: str
 
 
@@ -242,6 +246,7 @@ class NotificationOut(BaseModel):
 class HandoverOut(BaseModel):
     instructions: str
     code: str
+    qrPayload: Optional[str] = None
     expiresAt: str
 
 
@@ -335,12 +340,40 @@ class CategoryCount(BaseModel):
     count: int
 
 
+class LocationHeatmapCell(BaseModel):
+    campus: str
+    building: str
+    totalReports: int
+    lostCount: int
+    foundCount: int
+    returnedCount: int
+
+
 class AdminStatisticsOut(BaseModel):
     reports: int
     openClaims: int
     awaitingRecovery: int
     disputes: int
     byCategory: list[CategoryCount]
+    recoveryRatePercent: float = 0.0
+    avgRecoveryHours: Optional[float] = None
+    matchAcceptanceRatePercent: float = 0.0
+    avgAgentProcessingMs: Optional[int] = None
+    locationHeatmap: list[LocationHeatmapCell] = Field(default_factory=list)
+
+
+class DetectiveAssistRequest(BaseModel):
+    kind: ReportKind = "lost"
+    message: str = Field(min_length=2, max_length=2000)
+    language: Literal["en", "te", "hi", "auto"] = "auto"
+    timezone: str = Field(default="UTC", max_length=64)
+    timezoneConfirmed: bool = True
+    currentDraft: dict[str, str] = Field(default_factory=dict)
+
+
+class MatchFeedbackRequest(BaseModel):
+    outcome: Literal["confirmed", "rejected"]
+    note: Optional[str] = Field(default=None, max_length=300)
 
 
 # --- Request payloads ---

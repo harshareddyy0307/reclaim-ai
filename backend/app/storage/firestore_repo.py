@@ -215,6 +215,28 @@ class FirestoreRepository:
             if d.get("proof_key"):
                 media_keys.append(d["proof_key"])
             doc.reference.delete()
+        for doc in self._col("recoveries").where("org_id", "==", org_id).where("claimant_id", "==", user_id).stream():
+            doc.reference.set(
+                {
+                    "claimant_id": "deleted-user",
+                    "handover_code_enc": None,
+                    "handover_instructions": "Account deleted by participant",
+                },
+                merge=True,
+            )
+        for doc in self._col("recoveries").where("org_id", "==", org_id).where("finder_id", "==", user_id).stream():
+            doc.reference.set(
+                {
+                    "finder_id": "deleted-user",
+                    "handover_code_enc": None,
+                    "handover_instructions": "Account deleted by participant",
+                },
+                merge=True,
+            )
+        for doc in self._col("idempotency").where("user_id", "==", user_id).stream():
+            doc.reference.delete()
+        for doc in self._col("analyses").where("user_id", "==", user_id).stream():
+            doc.reference.delete()
         for doc in self._col("notifications").where("user_id", "==", user_id).stream():
             doc.reference.delete()
         for doc in self._col("sessions").where("user_id", "==", user_id).stream():
@@ -848,6 +870,7 @@ class FirestoreRepository:
         user_id: Optional[str] = None,
         status: str = "",
         dispute_only: bool = False,
+        dispute_status: str = "",
         q: str = "",
         page: int = 1,
         page_size: int = 12,
@@ -864,6 +887,8 @@ class FirestoreRepository:
             if status and d.get("collection_status") != status:
                 continue
             if dispute_only and d.get("dispute_status", "none") == "none":
+                continue
+            if dispute_status and d.get("dispute_status", "none") != dispute_status:
                 continue
             if needle and needle not in (str(d.get("item_name", "")) + " " + str(d.get("id", ""))).lower():
                 continue
@@ -964,7 +989,9 @@ class FirestoreRepository:
         matches, _ = self.list_matches(org_id=org_id, user_id=user_id, page=1, page_size=500)
         potential_matches = sum(1 for m in matches if m.get("status") != "closed")
         claims, _ = self.list_claims(org_id=org_id, user_id=user_id, page=1, page_size=500)
-        pending_verification = sum(1 for c in claims if c.get("status") in ("pending", "submitted", "under_review"))
+        pending_verification = sum(
+            1 for c in claims if c.get("status") in ("pending", "needs_more_info", "submitted", "under_review")
+        )
         recoveries, _ = self.list_recoveries(org_id=org_id, user_id=user_id, page=1, page_size=500)
         recovered_items = sum(1 for r in recoveries if r.get("collection_status") == "Item returned")
         return {
@@ -977,20 +1004,47 @@ class FirestoreRepository:
     def get_admin_statistics(self, org_id: str) -> dict[str, Any]:
         reports = [d.to_dict() for d in self._col("reports").where("org_id", "==", org_id).limit(1000).stream() if d.exists]
         claims = [d.to_dict() for d in self._col("claims").where("org_id", "==", org_id).limit(1000).stream() if d.exists]
+        matches = [d.to_dict() for d in self._col("matches").where("org_id", "==", org_id).limit(1000).stream() if d.exists]
         recoveries = [
             d.to_dict() for d in self._col("recoveries").where("org_id", "==", org_id).limit(1000).stream() if d.exists
         ]
         counts: dict[str, int] = {}
+        heat: dict[tuple[str, str], dict[str, Any]] = {}
         for r in reports:
             cat = r.get("category", "Other")
             counts[cat] = counts.get(cat, 0) + 1
+            if r.get("status") != "archived":
+                key = (r.get("campus", "Campus"), r.get("building") or "General")
+                cell = heat.setdefault(
+                    key,
+                    {"campus": key[0], "building": key[1], "totalReports": 0, "lostCount": 0, "foundCount": 0, "returnedCount": 0},
+                )
+                cell["totalReports"] += 1
+                if r.get("kind") == "lost":
+                    cell["lostCount"] += 1
+                else:
+                    cell["foundCount"] += 1
+                if r.get("status") == "returned":
+                    cell["returnedCount"] += 1
         by_cat = [{"label": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        returned = [r for r in recoveries if r.get("collection_status") == "Item returned"]
+        rec_rate = round((len(returned) / len(recoveries)) * 100.0, 1) if recoveries else 0.0
+        accepted_match_ids = {
+            c.get("match_id") for c in claims if c.get("status") in ("submitted", "under_review", "approved", "needs_more_info")
+        }
+        match_rate = round((len(accepted_match_ids) / len(matches)) * 100.0, 1) if matches else 0.0
+        heat_list = sorted(heat.values(), key=lambda x: (-x["totalReports"], x["campus"]))[:12]
         return {
             "reports": len(reports),
-            "openClaims": sum(1 for c in claims if c.get("status") in ("pending", "submitted", "under_review")),
+            "openClaims": sum(1 for c in claims if c.get("status") in ("pending", "needs_more_info", "submitted", "under_review")),
             "awaitingRecovery": sum(1 for r in recoveries if r.get("collection_status") != "Item returned"),
             "disputes": sum(1 for r in recoveries if r.get("dispute_status", "none") != "none"),
             "byCategory": by_cat,
+            "recoveryRatePercent": rec_rate,
+            "avgRecoveryHours": None,
+            "matchAcceptanceRatePercent": match_rate,
+            "avgAgentProcessingMs": None,
+            "locationHeatmap": heat_list,
         }
 
     def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:
@@ -1014,13 +1068,23 @@ class FirestoreRepository:
             d = doc.to_dict() or {}
             if d.get("handover_expires_at") and d["handover_expires_at"] < now_iso:
                 doc.reference.set({"handover_code_enc": None, "collection_status": "Handover expired"}, merge=True)
+        purged_notifications = 0
+        for doc in self._col("notifications").where("org_id", "==", org_id).where("read", "==", True).limit(500).stream():
+            d = doc.to_dict() or {}
+            if d.get("at", "") < cutoff_iso:
+                doc.reference.delete()
+                purged_notifications += 1
+        purged_cache = 0
+        for doc in self._col("ai_cache").where("created_at", "<", cutoff_iso).limit(500).stream():
+            doc.reference.delete()
+            purged_cache += 1
         return (
             {
                 "purgedSessions": purged_sessions,
                 "archivedReports": archived_reports,
                 "scrubbedMedia": len(media_keys),
-                "purgedNotifications": 0,
-                "purgedAiCache": 0,
+                "purgedNotifications": purged_notifications,
+                "purgedAiCache": purged_cache,
             },
             media_keys,
         )

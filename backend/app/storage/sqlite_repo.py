@@ -172,6 +172,8 @@ class SQLiteRepository:
             status TEXT NOT NULL,
             metrics_json TEXT NOT NULL,
             explanation_json TEXT NOT NULL,
+            feedback_outcome TEXT,
+            feedback_note TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(lost_id, found_id)
@@ -193,6 +195,8 @@ class SQLiteRepository:
             evaluation_json TEXT,
             is_suspicious INTEGER NOT NULL DEFAULT 0,
             suspicion_reason TEXT NOT NULL DEFAULT '',
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             history_json TEXT NOT NULL,
@@ -290,7 +294,11 @@ class SQLiteRepository:
             self._ensure_column("reports", "flag_reason", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("reports", "moderation_status", "TEXT NOT NULL DEFAULT 'clear'")
             self._ensure_column("matches", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("matches", "feedback_outcome", "TEXT")
+            self._ensure_column("matches", "feedback_note", "TEXT")
             self._ensure_column("claims", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("claims", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("claims", "max_attempts", "INTEGER NOT NULL DEFAULT 3")
             self._ensure_column("notifications", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
             self._ensure_column("recoveries", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
             self._ensure_column("workflows", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
@@ -1045,6 +1053,8 @@ class SQLiteRepository:
             "status": row["status"],
             "metrics": json.loads(row["metrics_json"]),
             "explanation": json.loads(row["explanation_json"]),
+            "feedback_outcome": row["feedback_outcome"] if "feedback_outcome" in row.keys() else None,
+            "feedback_note": row["feedback_note"] if "feedback_note" in row.keys() else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1107,8 +1117,14 @@ class SQLiteRepository:
                 if expected_updated_at is not None and cur["updated_at"] != expected_updated_at:
                     raise ConflictError("Match changed. Refresh and retry.")
                 self._conn.execute(
-                    "UPDATE matches SET status = ?, updated_at = ? WHERE id = ?",
-                    (updates.get("status", cur["status"]), updates.get("updated_at", utc_iso()), match_id),
+                    "UPDATE matches SET status = ?, feedback_outcome = ?, feedback_note = ?, updated_at = ? WHERE id = ?",
+                    (
+                        updates.get("status", cur["status"]),
+                        updates.get("feedback_outcome", cur.get("feedback_outcome")),
+                        updates.get("feedback_note", cur.get("feedback_note")),
+                        updates.get("updated_at", utc_iso()),
+                        match_id,
+                    ),
                 )
                 self._conn.execute("COMMIT")
             except Exception:
@@ -1198,6 +1214,8 @@ class SQLiteRepository:
             "evaluation": json.loads(row["evaluation_json"]) if row["evaluation_json"] else None,
             "is_suspicious": bool(row["is_suspicious"]),
             "suspicion_reason": row["suspicion_reason"],
+            "attempt_count": int(row["attempt_count"]) if "attempt_count" in row.keys() else 0,
+            "max_attempts": int(row["max_attempts"]) if "max_attempts" in row.keys() else 3,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "history": json.loads(row["history_json"]),
@@ -1275,6 +1293,8 @@ class SQLiteRepository:
                         evaluation_json = ?,
                         is_suspicious = ?,
                         suspicion_reason = ?,
+                        attempt_count = ?,
+                        max_attempts = ?,
                         updated_at = ?,
                         history_json = ?
                     WHERE id = ?
@@ -1291,6 +1311,8 @@ class SQLiteRepository:
                         ),
                         int(bool(updates.get("is_suspicious", cur["is_suspicious"]))),
                         updates.get("suspicion_reason", cur["suspicion_reason"]),
+                        int(updates.get("attempt_count", cur.get("attempt_count", 0))),
+                        int(updates.get("max_attempts", cur.get("max_attempts", 3))),
                         updates.get("updated_at", utc_iso()),
                         json.dumps(updates.get("history", cur["history"])),
                         claim_id,
@@ -1337,7 +1359,7 @@ class SQLiteRepository:
                 )
 
                 competing = self._conn.execute(
-                    "SELECT id, claimant_id, history_json FROM claims WHERE found_id = ? AND id != ? AND status IN ('pending', 'submitted', 'under_review')",
+                    "SELECT id, claimant_id, history_json FROM claims WHERE found_id = ? AND id != ? AND status IN ('pending', 'needs_more_info', 'submitted', 'under_review')",
                     (cur["found_id"], claim_id),
                 ).fetchall()
                 rejected_claimants: list[str] = []
@@ -1749,6 +1771,7 @@ class SQLiteRepository:
         user_id: Optional[str] = None,
         status: str = "",
         dispute_only: bool = False,
+        dispute_status: str = "",
         q: str = "",
         page: int = 1,
         page_size: int = 12,
@@ -1766,6 +1789,9 @@ class SQLiteRepository:
             params.append(status)
         if dispute_only:
             clauses.append("dispute_status != 'none'")
+        if dispute_status:
+            clauses.append("dispute_status = ?")
+            params.append(dispute_status)
         if q:
             like = f"%{q.strip().lower()}%"
             clauses.append("(lower(item_name) LIKE ? OR lower(id) LIKE ?)")
@@ -2005,7 +2031,7 @@ class SQLiteRepository:
                 (org_id, user_id, user_id),
             ).fetchone()[0]
             pending_verification = self._conn.execute(
-                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND claimant_id = ? AND status IN ('pending', 'submitted', 'under_review')",
+                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND claimant_id = ? AND status IN ('pending', 'needs_more_info', 'submitted', 'under_review')",
                 (org_id, user_id),
             ).fetchone()[0]
             recovered_items = self._conn.execute(
@@ -2023,11 +2049,19 @@ class SQLiteRepository:
         with self._lock:
             reports_count = self._conn.execute("SELECT COUNT(*) FROM reports WHERE org_id = ?", (org_id,)).fetchone()[0]
             open_claims = self._conn.execute(
-                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND status IN ('pending', 'submitted', 'under_review')",
+                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND status IN ('pending', 'needs_more_info', 'submitted', 'under_review')",
                 (org_id,),
             ).fetchone()[0]
             awaiting_recovery = self._conn.execute(
                 "SELECT COUNT(*) FROM recoveries WHERE org_id = ? AND collection_status != 'Item returned'",
+                (org_id,),
+            ).fetchone()[0]
+            returned_recs = self._conn.execute(
+                "SELECT r.created_at, r.handover_redeemed_at, rep.created_at as lost_created_at FROM recoveries r LEFT JOIN reports rep ON rep.id = r.lost_id WHERE r.org_id = ? AND r.collection_status = 'Item returned'",
+                (org_id,),
+            ).fetchall()
+            total_recs = self._conn.execute(
+                "SELECT COUNT(*) FROM recoveries WHERE org_id = ?",
                 (org_id,),
             ).fetchone()[0]
             disputes = self._conn.execute(
@@ -2038,12 +2072,69 @@ class SQLiteRepository:
                 "SELECT category, COUNT(*) as cnt FROM reports WHERE org_id = ? GROUP BY category ORDER BY cnt DESC, category ASC",
                 (org_id,),
             ).fetchall()
+            total_matches = self._conn.execute("SELECT COUNT(*) FROM matches WHERE org_id = ?", (org_id,)).fetchone()[0]
+            accepted_matches = self._conn.execute(
+                "SELECT COUNT(DISTINCT match_id) FROM claims WHERE org_id = ? AND status IN ('submitted', 'under_review', 'approved', 'needs_more_info')",
+                (org_id,),
+            ).fetchone()[0]
+            avg_ms_row = self._conn.execute(
+                "SELECT AVG(duration_ms) as avg_ms FROM agent_executions WHERE org_id = ? AND duration_ms IS NOT NULL",
+                (org_id,),
+            ).fetchone()
+            heat_rows = self._conn.execute(
+                """
+                SELECT campus, COALESCE(NULLIF(building, ''), 'General') as bld,
+                    COUNT(*) as total_reports,
+                    SUM(CASE WHEN kind = 'lost' THEN 1 ELSE 0 END) as lost_cnt,
+                    SUM(CASE WHEN kind = 'found' THEN 1 ELSE 0 END) as found_cnt,
+                    SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as ret_cnt
+                FROM reports
+                WHERE org_id = ? AND status != 'archived'
+                GROUP BY campus, bld
+                ORDER BY total_reports DESC, campus ASC
+                LIMIT 12
+                """,
+                (org_id,),
+            ).fetchall()
+
+            durations_h: list[float] = []
+            for rr in returned_recs:
+                start_s = rr["lost_created_at"] or rr["created_at"]
+                end_s = rr["handover_redeemed_at"]
+                if start_s and end_s:
+                    try:
+                        t0 = datetime.fromisoformat(start_s.replace("Z", "+00:00"))
+                        t1 = datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+                        durations_h.append(max(0.0, (t1 - t0).total_seconds() / 3600.0))
+                    except Exception:
+                        pass
+
+            recovery_rate = round((len(returned_recs) / total_recs) * 100.0, 1) if total_recs else 0.0
+            avg_recovery_hours = round(sum(durations_h) / len(durations_h), 2) if durations_h else None
+            match_acceptance_rate = round((accepted_matches / total_matches) * 100.0, 1) if total_matches else 0.0
+            avg_agent_ms = int(round(avg_ms_row["avg_ms"])) if avg_ms_row and avg_ms_row["avg_ms"] is not None else None
+
             return {
                 "reports": int(reports_count),
                 "openClaims": int(open_claims),
                 "awaitingRecovery": int(awaiting_recovery),
                 "disputes": int(disputes),
                 "byCategory": [{"label": r["category"], "count": int(r["cnt"])} for r in cat_rows],
+                "recoveryRatePercent": recovery_rate,
+                "avgRecoveryHours": avg_recovery_hours,
+                "matchAcceptanceRatePercent": match_acceptance_rate,
+                "avgAgentProcessingMs": avg_agent_ms,
+                "locationHeatmap": [
+                    {
+                        "campus": hr["campus"],
+                        "building": hr["bld"],
+                        "totalReports": int(hr["total_reports"]),
+                        "lostCount": int(hr["lost_cnt"] or 0),
+                        "foundCount": int(hr["found_cnt"] or 0),
+                        "returnedCount": int(hr["ret_cnt"] or 0),
+                    }
+                    for hr in heat_rows
+                ],
             }
 
     def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:

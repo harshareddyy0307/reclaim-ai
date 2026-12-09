@@ -263,9 +263,13 @@ try {
     .getByRole("heading", { name: "Recovery tracking", exact: true })
     .waitFor();
   await ownerPage.getByText("Handover ready").first().waitFor();
+  await ownerPage
+    .getByRole("img", { name: /Single-use QR code/i })
+    .first()
+    .waitFor();
   const codeText = (await ownerPage.locator("code").first().innerText()).trim();
   assert.match(codeText, /^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-  await runAxe(ownerPage, "Recovery tracking handover ready");
+  await runAxe(ownerPage, "Recovery tracking handover ready + QR");
 
   // 6. Admin validates handover code (invalid first, then real single-use code)
   await adminPage
@@ -323,6 +327,29 @@ try {
   await adminPage.getByRole("button", { name: "Run retention sweep" }).click();
   await adminPage.getByText(/Retention sweep complete/).waitFor();
 
+  // 7d. Admin Analytics Heatmap, Feedback Intelligence & Quality Centre
+  await adminPage.goto(base + "/admin/analytics");
+  await adminPage
+    .getByRole("heading", { name: /Campus location heatmap/i })
+    .waitFor();
+  await runAxe(adminPage, "Admin analytics & heatmap integrated");
+
+  await adminPage.goto(base + "/admin/feedback");
+  await adminPage
+    .getByRole("heading", { name: /Feedback intelligence/i })
+    .waitFor();
+  await runAxe(adminPage, "Admin feedback intelligence integrated");
+
+  await adminPage.goto(base + "/admin/quality");
+  await adminPage
+    .getByRole("heading", { name: /Engineering quality centre/i })
+    .waitFor();
+  await runAxe(adminPage, "Admin quality centre integrated");
+
+  // 7e. Multilingual switcher check (Telugu -> English)
+  await ownerPage.getByLabel("Interface language").selectOption("te");
+  await ownerPage.getByLabel("Interface language").selectOption("en");
+
   // 8. Mobile 320px viewport responsiveness check
   await ownerPage.setViewportSize({ width: 320, height: 740 });
   await ownerPage.goto(base + "/app");
@@ -334,6 +361,23 @@ try {
     "Mobile 320px overflow check",
   );
   await runAxe(ownerPage, "Dashboard mobile 320px integrated");
+
+  await adminPage.setViewportSize({ width: 320, height: 740 });
+  for (const adminPath of [
+    "/admin/analytics",
+    "/admin/feedback",
+    "/admin/quality",
+  ]) {
+    await adminPage.goto(base + adminPath);
+    await adminPage.locator(".loading").waitFor({ state: "hidden" });
+    assert.ok(
+      await adminPage.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      `Admin ${adminPath} 320px overflow check`,
+    );
+  }
+  await runAxe(adminPage, "Admin feedback mobile 320px integrated");
 
   assert.deepEqual(errors, [], "Browser runtime errors");
   assert.deepEqual(axeFailures, [], "Axe accessibility violations");

@@ -32,10 +32,22 @@ from app.dependencies import (
     get_repo,
     to_public_report,
 )
-from app.models.schemas import ImageAnalysisOut, PageOut, PublicReportOut, UserOut
+from app.models.schemas import (
+    DetectiveAssistRequest,
+    ImageAnalysisOut,
+    PageOut,
+    PublicReportOut,
+    UserOut,
+)
+from app.services.detective import ConversationalDetectiveService
 from app.services.orchestrator import WorkflowOrchestrator
 from app.storage.base import Repository
-from app.storage.media import ImageValidationError, ProcessedImage, validate_and_sanitize_image
+from app.storage.media import (
+    ImageValidationError,
+    ProcessedImage,
+    read_upload_bounded,
+    validate_and_sanitize_image,
+)
 
 router = APIRouter(tags=["reports"])
 
@@ -120,11 +132,11 @@ def get_report(
     authorized = report["user_id"] == user.id or user.role == "admin"
     if not authorized:
         # Also authorize if user participates in a match or notification referencing this report
-        matches, _ = repo.list_matches(org_id=user.orgId, user_id=user.id, page=1, page_size=200)
+        matches, _ = repo.list_matches(org_id=user.orgId, user_id=user.id, page=1, page_size=1000)
         if any(m["lost_id"] == report_id or m["found_id"] == report_id for m in matches):
             authorized = True
     if not authorized:
-        notes, _ = repo.list_notifications(user_id=user.id, page=1, page_size=200)
+        notes, _ = repo.list_notifications(user_id=user.id, page=1, page_size=1000)
         if any(n["report_id"] == report_id for n in notes):
             authorized = True
 
@@ -159,19 +171,14 @@ async def _handle_create_report(
     repo: Repository,
     orchestrator: WorkflowOrchestrator,
 ):
-    image_bytes = await image.read() if image is not None else None
-    proof_bytes = await proof.read() if proof is not None else None
-
-    if image_bytes is not None and len(image_bytes) > settings.max_upload_bytes:
+    try:
+        image_bytes = await read_upload_bounded(image, settings.max_upload_bytes) if image is not None else None
+        proof_bytes = await read_upload_bounded(proof, settings.max_upload_bytes) if proof is not None else None
+    except ImageValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={"code": "payload_too_large", "message": "Choose an image smaller than or equal to 5 MB."},
-        )
-    if proof_bytes is not None and len(proof_bytes) > settings.max_upload_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={"code": "payload_too_large", "message": "Choose a proof image smaller than or equal to 5 MB."},
-        )
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
 
     processed_image = _safe_process_upload(image_bytes, settings)
     processed_proof = _safe_process_upload(proof_bytes, settings)
@@ -243,7 +250,7 @@ async def _handle_create_report(
 
     if not intake_out.valid or not saved_report:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "code": "validation_failed",
                 "message": " ".join(intake_out.errors) or "Invalid report fields.",
@@ -376,7 +383,13 @@ async def analyze_image(
     settings: Settings = Depends(get_app_settings),
     orchestrator: WorkflowOrchestrator = Depends(get_orchestrator),
 ) -> ImageAnalysisOut:
-    raw = await image.read()
+    try:
+        raw = await read_upload_bounded(image, settings.max_upload_bytes)
+    except ImageValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     processed = _safe_process_upload(raw, settings)
     assert processed is not None
     result = await orchestrator.run_image_analysis(org_id=user.orgId, user_id=user.id, processed=processed)
@@ -411,4 +424,26 @@ def get_image_analysis(
         status=rec["status"],
         suggestions=rec.get("suggestions"),
         message=rec.get("message"),
+    )
+
+
+@router.post(
+    "/reports/detective",
+    dependencies=[Depends(enforce_csrf), Depends(enforce_rate_limit("detective_assist", 30))],
+)
+async def conversational_detective(
+    payload: DetectiveAssistRequest,
+    user: UserOut = Depends(get_current_user),
+    orchestrator: WorkflowOrchestrator = Depends(get_orchestrator),
+) -> dict:
+    """Conversational AI Detective extracting a draft report for explicit user confirmation."""
+    service = ConversationalDetectiveService(orchestrator.gemini)
+    return await service.extract_draft(
+        user_id=user.id,
+        kind=payload.kind,
+        message=payload.message,
+        language=payload.language,
+        timezone_name=payload.timezone,
+        timezone_confirmed=payload.timezoneConfirmed,
+        current_draft=payload.currentDraft,
     )

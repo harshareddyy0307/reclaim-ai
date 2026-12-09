@@ -8,7 +8,9 @@ import type {
   AdminDetail,
   AdminRecord,
   AdminStatistics,
+  FeedbackIntelligenceReport,
   Organization,
+  QualityCentreReport,
   VenueLocation,
 } from "../api/models";
 import {
@@ -40,43 +42,120 @@ function Stats({ analytics }: { analytics: boolean }) {
         subtitle="Administrative review and recovery operations."
       />
       <Resource state={state}>
-        {(d) => (
-          <>
-            <div className="stat-grid">
-              {(
-                [
-                  ["Total reports", d.reports],
-                  ["Open claims", d.openClaims],
-                  ["Awaiting recovery", d.awaitingRecovery],
-                  ["Disputes", d.disputes],
-                ] as const
-              ).map(([k, v]) => (
-                <section className="stat" key={k}>
-                  <strong>{v}</strong>
-                  <span>{k}</span>
+        {(d) => {
+          const maxCell = Math.max(
+            1,
+            ...(d.locationHeatmap || []).map((h) => h.totalReports),
+          );
+          return (
+            <>
+              <h2 className="sr-only">Evaluation pillars</h2>
+              <div className="stat-grid">
+                {(
+                  [
+                    ["Total reports", d.reports],
+                    ["Open claims", d.openClaims],
+                    ["Awaiting recovery", d.awaitingRecovery],
+                    ["Disputes", d.disputes],
+                    ["Recovery rate", `${d.recoveryRatePercent ?? 0}%`],
+                    [
+                      "Match acceptance",
+                      `${d.matchAcceptanceRatePercent ?? 0}%`,
+                    ],
+                    [
+                      "Avg recovery time",
+                      d.avgRecoveryHours != null
+                        ? `${d.avgRecoveryHours} h`
+                        : "N/A",
+                    ],
+                    [
+                      "Mean agent speed",
+                      d.avgAgentProcessingMs != null
+                        ? `${d.avgAgentProcessingMs} ms`
+                        : "N/A",
+                    ],
+                  ] as const
+                ).map(([k, v]) => (
+                  <section className="stat" key={k}>
+                    <strong>{v}</strong>
+                    <span>{k}</span>
+                  </section>
+                ))}
+              </div>
+              <section className="panel">
+                <h2>Reports by category</h2>
+                {d.byCategory.length ? (
+                  <dl className="facts">
+                    {d.byCategory.map((c) => (
+                      <div key={c.label}>
+                        <dt>{c.label}</dt>
+                        <dd>{c.count}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : (
+                  <Empty title="No category data" />
+                )}
+              </section>
+              {d.locationHeatmap && d.locationHeatmap.length > 0 && (
+                <section className="panel">
+                  <h2>Campus location heatmap (aggregated, privacy-safe)</h2>
+                  <div
+                    className="table-scroll"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Campus location heatmap"
+                  >
+                    <table>
+                      <caption>Campus location report density</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Venue</th>
+                          <th scope="col">Total</th>
+                          <th scope="col">Lost / Found / Returned</th>
+                          <th scope="col">Density</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {d.locationHeatmap.map((cell) => {
+                          const pct = Math.round(
+                            (cell.totalReports / maxCell) * 100,
+                          );
+                          return (
+                            <tr key={`${cell.campus}-${cell.building}`}>
+                              <th scope="row">
+                                {cell.campus} · {cell.building}
+                              </th>
+                              <td>{cell.totalReports}</td>
+                              <td>
+                                {cell.lostCount} / {cell.foundCount} /{" "}
+                                {cell.returnedCount}
+                              </td>
+                              <td>
+                                <meter
+                                  aria-label={`${cell.campus} ${cell.building}: ${cell.totalReports} reports (${pct}% of peak)`}
+                                  min={0}
+                                  max={maxCell}
+                                  value={cell.totalReports}
+                                >
+                                  {pct}%
+                                </meter>{" "}
+                                <span>{pct}%</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </section>
-              ))}
-            </div>
-            <section className="panel">
-              <h2>Reports by category</h2>
-              {d.byCategory.length ? (
-                <dl className="facts">
-                  {d.byCategory.map((c) => (
-                    <div key={c.label}>
-                      <dt>{c.label}</dt>
-                      <dd>{c.count}</dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : (
-                <Empty title="No category data" />
               )}
-            </section>
-            <Link className="btn" to="/admin/reports">
-              Manage reports
-            </Link>
-          </>
-        )}
+              <Link className="btn" to="/admin/reports">
+                Manage reports
+              </Link>
+            </>
+          );
+        }}
       </Resource>
     </>
   );
@@ -313,7 +392,7 @@ function Records({ section }: { section: string }) {
                 type="text"
                 autoComplete="off"
                 required
-                placeholder="XXXX-XXXX-XXXX"
+                placeholder="XXXX-XXXX-XXXX or RECLAIM1..."
                 value={handoverCode}
                 onChange={(e) => setHandoverCode(e.target.value)}
               />
@@ -513,6 +592,183 @@ function LocationsAndPolicy() {
   );
 }
 
+function FeedbackIntelligenceView() {
+  const state = useResource<FeedbackIntelligenceReport>(
+    "/admin/feedback-intelligence",
+  );
+  return (
+    <>
+      <PageTitle
+        title="Feedback intelligence & matching evaluation"
+        subtitle="Live ground-truth outcomes, labelled synthetic benchmark, and weight preset comparison."
+      />
+      <Resource state={state}>
+        {(d) => (
+          <>
+            <section className="panel">
+              <h2>Live organization match outcomes</h2>
+              <dl className="facts">
+                <div>
+                  <dt>Total matches</dt>
+                  <dd>{d.liveOutcomes.totalMatches}</dd>
+                </div>
+                <div>
+                  <dt>Confirmed matches</dt>
+                  <dd>{d.liveOutcomes.confirmedMatches}</dd>
+                </div>
+                <div>
+                  <dt>Rejected matches</dt>
+                  <dd>{d.liveOutcomes.rejectedMatches}</dd>
+                </div>
+                <div>
+                  <dt>Measured precision</dt>
+                  <dd>
+                    {d.liveOutcomes.measuredPrecision !== null
+                      ? `${Math.round(d.liveOutcomes.measuredPrecision * 100)}%`
+                      : "Insufficient ground truth (<3 reviewed matches)"}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+            <section className="panel">
+              <h2>Synthetic evaluation presets</h2>
+              <p>{d.syntheticDatasetLimitations}</p>
+              <div
+                className="table-scroll"
+                tabIndex={0}
+                role="region"
+                aria-label="Synthetic evaluation presets"
+              >
+                <table>
+                  <caption>Synthetic matching preset comparisons</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Preset</th>
+                      <th scope="col">Precision</th>
+                      <th scope="col">Recall</th>
+                      <th scope="col">F1-score</th>
+                      <th scope="col">Confusion matrix (TP/FP/FN/TN)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.presetComparisons.map((p) => (
+                      <tr key={p.preset}>
+                        <th scope="row">{p.preset}</th>
+                        <td>{p.precision}</td>
+                        <td>{p.recall}</td>
+                        <td>{p.f1}</td>
+                        <td>
+                          {p.confusionMatrix.tp} / {p.confusionMatrix.fp} /{" "}
+                          {p.confusionMatrix.fn} / {p.confusionMatrix.tn}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+            <section className="panel">
+              <h2>Evidence-based recommendations</h2>
+              <ul>
+                {d.recommendations.map((rec, i) => (
+                  <li key={i}>{rec}</li>
+                ))}
+              </ul>
+              <small>
+                Automatic rule modification disabled:{" "}
+                {d.autoModifyBlocked
+                  ? "requires explicit administrator approval."
+                  : "enabled"}
+              </small>
+            </section>
+          </>
+        )}
+      </Resource>
+    </>
+  );
+}
+
+function QualityCentreView() {
+  const state = useResource<QualityCentreReport>("/admin/quality-centre");
+  return (
+    <>
+      <PageTitle
+        title="Engineering quality centre"
+        subtitle="Administrator-only evidence across quality, security, efficiency, testing, accessibility, and alignment."
+      />
+      <Resource state={state}>
+        {(d) => (
+          <>
+            <section className="panel">
+              <h2>Runtime configuration</h2>
+              <dl className="facts">
+                <div>
+                  <dt>Report generated</dt>
+                  <dd>{dateText(d.generatedAt)}</dd>
+                </div>
+                <div>
+                  <dt>Environment</dt>
+                  <dd>{d.environment}</dd>
+                </div>
+                <div>
+                  <dt>Storage & media</dt>
+                  <dd>
+                    {d.configuration.storageBackend} /{" "}
+                    {d.configuration.mediaBackend}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Gemini mode</dt>
+                  <dd>
+                    {d.configuration.geminiConfigured
+                      ? `Configured (${d.configuration.geminiModel})`
+                      : "Deterministic fallback active"}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+            <h2 className="sr-only">Evaluation pillars</h2>
+            <div className="stat-grid">
+              {d.pillars.map((pil) => (
+                <section className="panel" key={pil.id}>
+                  <div className="tag-row">
+                    <Status>{pretty(pil.status)}</Status>
+                  </div>
+                  <h3>{pil.title}</h3>
+                  <dl className="facts">
+                    {Object.entries(pil.metrics).map(([k, v]) => (
+                      <div key={k}>
+                        <dt>{k}</dt>
+                        <dd>
+                          {Array.isArray(v)
+                            ? v.join(", ")
+                            : typeof v === "object" && v !== null
+                              ? JSON.stringify(v)
+                              : String(v)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              ))}
+            </div>
+            {!!d.unverifiedPaths.length && (
+              <section className="panel">
+                <h2>Unverified live dependencies (disclosed honestly)</h2>
+                <ul>
+                  {d.unverifiedPaths.map((u, i) => (
+                    <li key={i}>{u}</li>
+                  ))}
+                </ul>
+              </section>
+            )}
+          </>
+        )}
+      </Resource>
+    </>
+  );
+}
+
 export default function Admin() {
   const section = useLocation().pathname.split("/")[2] || "";
   return (
@@ -522,6 +778,10 @@ export default function Admin() {
           <Stats analytics={!!section} />
         ) : section === "locations" ? (
           <LocationsAndPolicy />
+        ) : section === "feedback" ? (
+          <FeedbackIntelligenceView />
+        ) : section === "quality" ? (
+          <QualityCentreView />
         ) : sections[section] ? (
           <Records key={section} section={section} />
         ) : (

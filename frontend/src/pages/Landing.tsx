@@ -258,7 +258,7 @@ export default function Landing() {
               Meet the detectives<span className="heading-dot">.</span>
             </h2>
             <p className="section-intro">
-              Six specialized agents work together on each case.
+              Seven specialized agents work together on each case.
             </p>
             <div className="agents-explorer">
               <div className="agent-choices">

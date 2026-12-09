@@ -40,13 +40,13 @@
 - **Implemented**: Indexed SQLite queries (`org_id`-indexed across tenant tables), bounded match candidate retrieval (`MATCH_CANDIDATE_LIMIT=50`), 12-item pagination across all collection endpoints, Pillow resizing (`<= 1600px`), reusable `visual_features` (`dhash` + 64-bin colour histogram), SHA-256 `ai_cache` preventing redundant Gemini calls, daily per-user (`25`) and global (`1000`) AI call cost quotas (`OperationalMetrics`), bounded timeouts (`15s`) and retries (`max 2`).
 - **Benchmarks**:
   - `test_matching_and_api_latency_benchmark` verified bounded matching intake under `2000 ms` and `GET /api/matches` under `500 ms`. Standalone 50-candidate benchmark measured `232.16 ms` for lost-report intake + 50-candidate matching and `8.43 ms` for `GET /api/matches`.
-  - `test_load_representative.py` (`40` concurrent operations over `120` seeded reports): `p50=23.50ms`, `p95=501.62ms`, `p99=538.48ms`, `throughput=43.8 req/s`, `0%` error rate.
+  - `test_load_representative.py` (`40` concurrent operations over `120` seeded reports): `p50=54.85ms`, `p95=709.90ms`, `p99=791.66ms`, `throughput=28.6 req/s`, `0%` error rate.
 - **Remaining Limitation**: Rate limiter and AI daily quota counters are in-memory per Cloud Run container instance; multi-instance strict global enforcement requires Redis/Memorystore under horizontal scaling.
 
 ## 4. Testing — Verified
 
-- **Backend**: `36 passed, 0 failed` (`16.64s`) with **90%** line coverage across `app/` (`3,498` statements, `347` missed; excluding `firestore_repo.py`). Includes `test_production_features.py` (tenant isolation, privacy consent/export/deletion, retention purge, moderation, AI quotas, SQLite backup/restore) and `test_load_representative.py`.
-- **Frontend**: `10 passed` Vitest unit/a11y tests + `16` real-browser demo/boundary `axe-core` audits (`tests/browser.mjs`) + `11` integrated full-stack Playwright E2E `axe-core` audits (`tests/e2e_fullstack.mjs`, covering Settings privacy/org + Admin Locations & policy).
+- **Backend**: `45 passed, 0 failed` (`31.37s`) with **91%** line coverage across `app/` (`4,121` statements, `383` missed; excluding `firestore_repo.py`). Includes `test_production_features.py`, `test_load_representative.py`, `test_innovative_ai.py`, and `test_advanced_features.py` (Conversational Detective, Fraud Detection Agent, Adaptive Verification, Multilingual matching, QR tokens, Feedback Intelligence, Synthetic Evaluation, and Quality Centre).
+- **Frontend**: `12 passed` Vitest unit/a11y tests + `16` real-browser demo/boundary `axe-core` audits (`tests/browser.mjs`) + `15` integrated full-stack Playwright E2E `axe-core` audits (`tests/e2e_fullstack.mjs`, covering QR handover SVG, Settings privacy/org, Admin Locations & policy, Analytics Heatmap, Feedback Intelligence, and Quality Centre).
 - **Defects Found & Fixed During Audit**:
   1. `test_concurrent_claim_approvals_enforces_optimistic_lock` exposed a test fixture lifespan-close race (`with TestClient(app)` closing the shared SQLite connection from a worker thread); fixed in test helper.
   2. `tests/e2e_fullstack.mjs` verified strict CSP (`script-src 'self'`) blocks injected scripts, resolved via `bypassCSP: true` on Playwright test contexts only.
@@ -54,7 +54,7 @@
 ## 5. Accessibility — Verified
 
 - Preserved semantic landmarks, native `<dialog>`, keyboard focus rings (`:focus-visible`), skip navigation, live announcements (`role="alert"`, `role="status"`, `aria-live="polite"`), accessible `<meter>` and `<progress>` elements, and `@media (prefers-reduced-motion: reduce)`.
-- Verified zero WCAG 2.0/2.1/2.2 A/AA `axe-core` violations across `16` demo audits and `11` live full-stack audits (including Settings privacy/org controls and Admin Locations & policy), verified contrast ratios (`18.55:1` dark body, `16.59:1` light body, `5.37:1` primary button), and verified zero horizontal overflow from `320px` to `1920px`.
+- Verified zero WCAG 2.0/2.1/2.2 A/AA `axe-core` violations across `16` demo audits and `15` live full-stack audits (including Settings privacy/org, Admin Locations & policy, Campus Heatmap, Feedback Intelligence, and Quality Centre), verified contrast ratios (`18.55:1` dark body, `16.59:1` light body, `5.37:1` primary button), and verified zero horizontal overflow from `320px` to `1920px`.
 
 ## 6. Problem Statement Alignment & Deployment Readiness
 

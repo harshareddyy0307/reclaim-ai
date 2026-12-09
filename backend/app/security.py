@@ -157,6 +157,8 @@ def validate_return_to(target: Optional[str], default: str = "/app") -> str:
         return default
     if not re.match(r"^/(?:app|admin|browse)(?:/[A-Za-z0-9._~/-]*)?$", path) and path != "/":
         return default
+    if parsed.query and re.search(r"[<>\"'`]", unquote(parsed.query)):
+        return default
     query = f"?{parsed.query}" if parsed.query else ""
     return f"{path}{query}"
 

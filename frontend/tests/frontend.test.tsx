@@ -10,6 +10,8 @@ import { MemoryRouter } from "react-router-dom";
 import axe from "axe-core";
 import Landing from "../src/pages/Landing";
 import ReportForm from "../src/pages/ReportForm";
+import { QrCode, encodeQrMatrix } from "../src/components/QrCode";
+import { setAppLanguage, t } from "../src/i18n";
 import { validateFile } from "../src/components/ui";
 import { ApiError, authUrl, request, safeImage } from "../src/api/client";
 import { mockRequest } from "../src/api/mock";
@@ -195,5 +197,27 @@ describe("transport boundaries", () => {
   it("rejects executable image URLs and external sign-in return targets", () => {
     expect(safeImage("javascript:alert(1)")).toBeUndefined();
     expect(authUrl("//elsewhere.example")).toContain("%2Fapp");
+  });
+});
+describe("qr code and multilingual i18n", () => {
+  it("encodes valid square QR matrices and renders accessible SVG", () => {
+    const mat = encodeQrMatrix(
+      "RECLAIM1.rec-1234.ABCD-EFGH-JKLM.0123456789abcdef",
+    );
+    expect(mat.length).toBeGreaterThanOrEqual(21);
+    expect(mat.length).toBe(mat[0].length);
+    const { getByRole } = render(
+      <QrCode value="RECLAIM1.rec-1234.ABCD-EFGH-JKLM.0123456789abcdef" />,
+    );
+    expect(getByRole("img", { name: /QR code/i })).toBeTruthy();
+  });
+  it("switches localized UI strings and syncs document lang", () => {
+    setAppLanguage("te");
+    expect(document.documentElement.lang).toBe("te");
+    expect(t("te", "recoveryTitle")).not.toBe(t("en", "recoveryTitle"));
+    setAppLanguage("hi");
+    expect(document.documentElement.lang).toBe("hi");
+    expect(t("hi", "detectiveTitle")).not.toBe(t("en", "detectiveTitle"));
+    setAppLanguage("en");
   });
 });

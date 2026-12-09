@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import uuid
 from dataclasses import dataclass
@@ -18,6 +19,31 @@ from app.security import (
     utc_now,
 )
 from app.storage.base import ConflictError, Repository
+
+
+def build_qr_payload(recovery_id: str, raw_code: str, expires_at: str, secret_key: str) -> str:
+    """Create an HMAC-authenticated single-use handover QR token."""
+    msg = f"{recovery_id}:{raw_code.upper()}:{expires_at}".encode("utf-8")
+    sig = hmac.new(secret_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:16]
+    return f"RECLAIM1.{recovery_id}.{raw_code.upper()}.{sig}"
+
+
+def parse_and_verify_qr_or_code(raw_input: str, recovery_id: str, expires_at: str, secret_key: str) -> Optional[str]:
+    """Verify signed QR payload or return clean manual code; None if QR signature/target is invalid."""
+    clean = (raw_input or "").strip()
+    if not clean.startswith("RECLAIM1."):
+        return clean
+    parts = clean.split(".")
+    if len(parts) != 4:
+        return None
+    _, qr_rec_id, qr_code, qr_sig = parts
+    if qr_rec_id != recovery_id:
+        return None
+    expected_msg = f"{qr_rec_id}:{qr_code.upper()}:{expires_at}".encode("utf-8")
+    expected_sig = hmac.new(secret_key.encode("utf-8"), expected_msg, hashlib.sha256).hexdigest()[:16]
+    if not hmac.compare_digest(qr_sig.lower(), expected_sig):
+        return None
+    return qr_code.upper()
 
 
 @dataclass(frozen=True)
@@ -180,16 +206,17 @@ class RecoveryCoordinationAgent:
                 )
                 raise ConflictError("Handover code has expired. Request a fresh code from an administrator.")
 
-        submitted_hash = hash_handover_code(payload.code, self.settings.secret_key)
+        parsed_code = parse_and_verify_qr_or_code(payload.code, rec["id"], expires_at or "", self.settings.secret_key)
+        submitted_hash = hash_handover_code(parsed_code, self.settings.secret_key) if parsed_code else ""
         expected_hash = rec.get("handover_code_hash") or ""
-        if not expected_hash or not hmac.compare_digest(submitted_hash, expected_hash):
+        if not parsed_code or not expected_hash or not hmac.compare_digest(submitted_hash, expected_hash):
             attempts = rec.get("handover_attempts", 0) + 1
             # Preserve updated_at on failed attempt counters so an admin can correct a typo in the active dialog
             self.repo.update_recovery(
                 rec["id"],
                 {"handover_attempts": attempts, "updated_at": rec["updated_at"]},
             )
-            raise ValueError("Invalid handover collection code.")
+            raise ValueError("Invalid handover collection code or QR token.")
 
         redeemed = self.repo.redeem_handover_atomic(
             recovery_id=rec["id"],

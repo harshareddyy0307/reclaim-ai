@@ -10,10 +10,11 @@ from difflib import SequenceMatcher
 from typing import Any, Optional
 
 from app.config import Settings
+from app.services.multilingual import normalize_multilingual_text
 
 _STOPWORDS = {
     "a", "an", "the", "and", "or", "with", "for", "of", "in", "on", "at", "to", "from", "by", "is", "was", "it",
-    "this", "that", "my", "unspecified", "unknown", "item", "report",
+    "this", "that", "my", "unspecified", "unknown", "item", "report", "campus",
 }
 
 
@@ -28,7 +29,8 @@ class MatchEvaluation:
 
 
 def _tokenize(text: str) -> set[str]:
-    tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    norm = normalize_multilingual_text(text or "")["normalized"]
+    tokens = re.findall(r"[a-z0-9]+", norm)
     return {t for t in tokens if len(t) > 1 and t not in _STOPWORDS}
 
 
@@ -151,9 +153,9 @@ def score_description_signal(lost: dict[str, Any], found: dict[str, Any]) -> tup
 
     base = 0.45 * name_sim + 0.55 * desc_sim
 
-    # Colour adjustment
-    col_l = (lost.get("colour") or "").strip().lower()
-    col_f = (found.get("colour") or "").strip().lower()
+    # Colour adjustment (cross-lingual aware)
+    col_l = normalize_multilingual_text(lost.get("colour") or "")["normalized"]
+    col_f = normalize_multilingual_text(found.get("colour") or "")["normalized"]
     if _is_meaningful(col_l) and _is_meaningful(col_f):
         if col_l == col_f or col_l in col_f or col_f in col_l:
             base = min(1.0, base + 0.18)
@@ -186,8 +188,8 @@ def score_location_signal(lost: dict[str, Any], found: dict[str, Any]) -> tuple[
     reasons: list[str] = []
     missing: list[str] = []
 
-    campus_l = (lost.get("campus") or "").strip().lower()
-    campus_f = (found.get("campus") or "").strip().lower()
+    campus_l = normalize_multilingual_text(lost.get("campus") or "")["normalized"]
+    campus_f = normalize_multilingual_text(found.get("campus") or "")["normalized"]
     campus_sim = _seq_ratio(campus_l, campus_f)
     if campus_l == campus_f or campus_sim >= 0.85:
         score = 65.0
@@ -198,8 +200,8 @@ def score_location_signal(lost: dict[str, Any], found: dict[str, Any]) -> tuple[
     else:
         return 12.0, [f"Different campuses reported ({lost.get('campus')} vs {found.get('campus')})."], []
 
-    bld_l = (lost.get("building") or "").strip().lower()
-    bld_f = (found.get("building") or "").strip().lower()
+    bld_l = normalize_multilingual_text(lost.get("building") or "")["normalized"]
+    bld_f = normalize_multilingual_text(found.get("building") or "")["normalized"]
     if _is_meaningful(bld_l) and _is_meaningful(bld_f):
         bld_sim = max(_seq_ratio(bld_l, bld_f), _jaccard(_tokenize(bld_l), _tokenize(bld_f)))
         if bld_sim >= 0.7:
@@ -210,8 +212,8 @@ def score_location_signal(lost: dict[str, Any], found: dict[str, Any]) -> tuple[
     else:
         missing.append("Building detail missing on one or both reports.")
 
-    loc_l = (lost.get("location") or "").strip().lower()
-    loc_f = (found.get("location") or "").strip().lower()
+    loc_l = normalize_multilingual_text(lost.get("location") or "")["normalized"]
+    loc_f = normalize_multilingual_text(found.get("location") or "")["normalized"]
     if _is_meaningful(loc_l) and _is_meaningful(loc_f):
         loc_sim = max(_seq_ratio(loc_l, loc_f), _jaccard(_tokenize(loc_l), _tokenize(loc_f)))
         if loc_sim >= 0.45:
@@ -246,7 +248,7 @@ def score_timestamp_signal(
     if delta_days < -7.0 or abs(delta_days) > max_window_days:
         return False, 0.0, ["Report dates fall outside compatible recovery timeline."], missing
 
-    if -7.0 <= delta_hours < -24.0:
+    if -7.0 <= delta_days < -1.0:
         return True, 18.0, ["Found date precedes lost date; treated as low temporal compatibility."], missing
     if -24.0 <= delta_hours < 0:
         return True, 60.0, ["Found and lost timestamps are within 24 hours."], missing
@@ -261,7 +263,12 @@ def score_timestamp_signal(
     return True, 30.0, [f"Found {int(round(delta_days))} days after the lost report."], missing
 
 
-def evaluate_match(lost: dict[str, Any], found: dict[str, Any], settings: Settings) -> MatchEvaluation:
+def evaluate_match(
+    lost: dict[str, Any],
+    found: dict[str, Any],
+    settings: Settings,
+    weights_override: Optional[dict[str, float]] = None,
+) -> MatchEvaluation:
     """Evaluate a lost/found report pair with pre-filtering and proportional weight redistribution."""
     # Category compatibility filter
     cat_l = lost.get("category", "Other")
@@ -293,10 +300,11 @@ def evaluate_match(lost: dict[str, Any], found: dict[str, Any], settings: Settin
     desc_score, desc_reasons, desc_missing = score_description_signal(lost, found)
     loc_score, loc_reasons, loc_missing = score_location_signal(lost, found)
 
+    w_cfg = weights_override or {}
     weights = {
-        "description": settings.weight_description,
-        "location": settings.weight_location,
-        "timestamp": settings.weight_timestamp,
+        "description": float(w_cfg.get("description", settings.weight_description)),
+        "location": float(w_cfg.get("location", settings.weight_location)),
+        "timestamp": float(w_cfg.get("timestamp", settings.weight_timestamp)),
     }
     signals = {
         "description": desc_score,
@@ -304,12 +312,29 @@ def evaluate_match(lost: dict[str, Any], found: dict[str, Any], settings: Settin
         "timestamp": ts_score,
     }
     if vis_score is not None:
-        weights["image"] = settings.weight_visual
+        weights["image"] = float(w_cfg.get("visual", settings.weight_visual))
         signals["image"] = vis_score
 
     total_weight = sum(weights.values()) or 1.0
     weighted_sum = sum(signals[k] * (weights[k] / total_weight) for k in signals)
     overall = round(max(0.0, min(100.0, weighted_sum)), 1)
+
+    reasons = vis_reasons + desc_reasons + loc_reasons + ts_reasons
+    brand_l = (lost.get("brand") or "").strip().lower()
+    brand_f = (found.get("brand") or "").strip().lower()
+    brand_mismatch = (
+        _is_meaningful(brand_l)
+        and _is_meaningful(brand_f)
+        and brand_l != brand_f
+        and brand_l not in brand_f
+        and brand_f not in brand_l
+    )
+    campus_l = normalize_multilingual_text(lost.get("campus") or "")["normalized"]
+    campus_f = normalize_multilingual_text(found.get("campus") or "")["normalized"]
+    campus_mismatch = bool(campus_l and campus_f and campus_l != campus_f and _seq_ratio(campus_l, campus_f) < 0.85 and _jaccard(_tokenize(campus_l), _tokenize(campus_f)) <= 0.3)
+    if brand_mismatch and campus_mismatch:
+        overall = round(max(0.0, overall - 28.0), 1)
+        reasons.append("Strong contradiction: both brand and campus differ across reports.")
 
     if overall >= 75.0:
         strength = "strong"
@@ -318,7 +343,6 @@ def evaluate_match(lost: dict[str, Any], found: dict[str, Any], settings: Settin
     else:
         strength = "weak"
 
-    reasons = vis_reasons + desc_reasons + loc_reasons + ts_reasons
     if not reasons:
         reasons = ["Heuristic comparison completed across available report attributes."]
     missing_evidence = vis_missing + desc_missing + loc_missing + ts_missing

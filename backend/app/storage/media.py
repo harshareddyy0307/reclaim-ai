@@ -76,6 +76,25 @@ def _check_magic_bytes(raw: bytes) -> bool:
     return False
 
 
+async def read_upload_bounded(upload_file, max_bytes: int) -> bytes:
+    """Read an UploadFile in chunks without buffering unbounded payloads into memory."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload_file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ImageValidationError(
+                "payload_too_large",
+                "Choose an image smaller than or equal to 5 MB.",
+                413,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def validate_and_sanitize_image(
     raw: bytes,
     max_bytes: int = 5 * 1024 * 1024,
@@ -189,7 +208,7 @@ class LocalMediaStorage:
     def _safe_path(self, key: str) -> Path:
         clean_key = key.lstrip("/").replace("\\", "/")
         candidate = (self.base_dir / clean_key).resolve()
-        if not str(candidate).startswith(str(self.base_dir)):
+        if not candidate.is_relative_to(self.base_dir):
             raise ValueError("Invalid media object key")
         return candidate
 

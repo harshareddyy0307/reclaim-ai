@@ -104,13 +104,21 @@ export interface VerificationQuestion {
   prompt: string;
 }
 export type ClaimStatus =
-  "pending" | "submitted" | "under_review" | "approved" | "rejected";
+  | "pending"
+  | "needs_more_info"
+  | "submitted"
+  | "under_review"
+  | "approved"
+  | "rejected";
 export interface OwnershipClaim {
   id: string;
   matchId: string;
   itemName: string;
   status: ClaimStatus;
   questions: VerificationQuestion[];
+  attemptCount?: number;
+  maxAttempts?: number;
+  adaptiveNotice?: string | null;
   updatedAt: string;
 }
 export interface Notification {
@@ -135,13 +143,19 @@ export interface Recovery {
   itemName: string;
   collectionStatus: string;
   events: EventEntry[];
-  handover?: { instructions: string; code: string; expiresAt: string };
+  handover?: {
+    instructions: string;
+    code: string;
+    qrPayload?: string | null;
+    expiresAt: string;
+  };
 }
 export const agentNames = [
   "Intake Agent",
   "Vision Intelligence Agent",
   "Matching Detective Agent",
   "Ownership Verification Agent",
+  "Fraud Detection Agent",
   "Notification Agent",
   "Recovery Coordination Agent",
 ] as const;
@@ -187,12 +201,81 @@ export interface AdminDetail extends AdminRecord {
   details: { label: string; value: string }[];
   history: EventEntry[];
 }
+export interface LocationHeatmapCell {
+  campus: string;
+  building: string;
+  totalReports: number;
+  lostCount: number;
+  foundCount: number;
+  returnedCount: number;
+}
 export interface AdminStatistics {
   reports: number;
   openClaims: number;
   awaitingRecovery: number;
   disputes: number;
   byCategory: { label: string; count: number }[];
+  recoveryRatePercent?: number;
+  avgRecoveryHours?: number | null;
+  matchAcceptanceRatePercent?: number;
+  avgAgentProcessingMs?: number | null;
+  locationHeatmap?: LocationHeatmapCell[];
+}
+export interface DetectiveResponse {
+  draft: Record<string, string>;
+  missingFields: string[];
+  followUpQuestions: string[];
+  resolvedDateNote: string;
+  aiStatus: string;
+  degraded: boolean;
+  degradedReason: string;
+  requiresConfirmation: boolean;
+}
+export interface FeedbackIntelligenceReport {
+  orgId: string;
+  liveOutcomes: {
+    totalMatches: number;
+    confirmedMatches: number;
+    rejectedMatches: number;
+    approvedClaims: number;
+    rejectedClaims: number;
+    measuredPrecision: number | null;
+    sufficientGroundTruth: boolean;
+  };
+  syntheticDatasetLimitations: string;
+  presetComparisons: {
+    preset: string;
+    weights: Record<string, number>;
+    precision: number;
+    recall: number;
+    f1: number;
+    confusionMatrix: { tp: number; fp: number; fn: number; tn: number };
+  }[];
+  recommendations: string[];
+  autoModifyBlocked: boolean;
+}
+export interface QualityCentreReport {
+  generatedAt: string;
+  snapshotCapturedAt: string | null;
+  snapshotAvailable: boolean;
+  environment: string;
+  configuration: {
+    storageBackend: string;
+    mediaBackend: string;
+    authMode: string;
+    geminiConfigured: boolean;
+    geminiModel: string;
+    multiOrgEnabled: boolean;
+    languagesSupported: string[];
+    dbHealthy: boolean;
+  };
+  pillars: {
+    id: string;
+    title: string;
+    status: string;
+    metrics: Record<string, unknown>;
+  }[];
+  unverifiedPaths: string[];
 }
 export interface Settings {
   matchAlerts: boolean;

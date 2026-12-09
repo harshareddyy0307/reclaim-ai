@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Any, Optional
 
+from app.agents.fraud import FraudDetectionAgent, FraudRiskInput
 from app.agents.intake import IntakeAgent, IntakeInput, IntakeOutput
 from app.agents.matching import MatchingDetectiveAgent, MatchingInput
 from app.agents.notification import NotificationAgent, NotificationInput
@@ -49,6 +50,7 @@ class WorkflowOrchestrator:
         self.vision_agent = VisionIntelligenceAgent(self.gemini)
         self.matching_agent = MatchingDetectiveAgent(repo, settings)
         self.verification_agent = OwnershipVerificationAgent(self.gemini)
+        self.fraud_agent = FraudDetectionAgent()
         self.notification_agent = NotificationAgent(repo)
         self.recovery_agent = RecoveryCoordinationAgent(repo, settings)
 
@@ -623,6 +625,39 @@ class WorkflowOrchestrator:
             proof_key = f"proofs/{org_id}/claims/{claim['id']}{processed_proof.extension}"
             self.media.put_object(proof_key, processed_proof.content, processed_proof.mime_type)
 
+        prior_claims, _ = self.repo.list_claims(
+            org_id=org_id,
+            user_id=claim["claimant_id"],
+            page=1,
+            page_size=100,
+        )
+        fraud_exec, t_fraud = self._start_exec(
+            workflow_id,
+            org_id,
+            claim["claimant_id"],
+            self.fraud_agent.name,
+            f"Assess fraud risk signals for {claim['item_name']}",
+        )
+        fraud_out = self.fraud_agent.evaluate(
+            FraudRiskInput(
+                org_id=org_id,
+                claimant_id=claim["claimant_id"],
+                claim=claim,
+                lost_report=lost,
+                found_report=found,
+                answers=answers,
+                has_proof=bool(proof_key),
+                prior_claims=prior_claims,
+            )
+        )
+        self._finish_exec(
+            fraud_exec,
+            t_fraud,
+            status="succeeded",
+            task=fraud_out.summary,
+            metadata={"riskScore": fraud_out.risk_score, "riskLevel": fraud_out.risk_level},
+        )
+
         exec_id, t0 = self._start_exec(
             workflow_id,
             org_id,
@@ -640,56 +675,125 @@ class WorkflowOrchestrator:
         )
 
         now = utc_iso()
-        new_status = "under_review" if eval_out.is_suspicious else "submitted"
+        attempt_count = int(claim.get("attempt_count", 0)) + 1
+        max_attempts = int(claim.get("max_attempts", 3))
+        combined_answers = {**(claim.get("answers") or {}), **answers}
+
+        # Check adaptive verification vs suspicious escalation vs standard review submission:
+        # Prompt injection or high-risk behavioral fraud routes directly to under_review.
+        # Genuine borderline insufficient responses (non-injection, missing private clue overlap, no proof)
+        # trigger adaptive follow-up questions until attempt_count hits max_attempts.
+        has_prompt_injection = any("prompt-injection" in f.lower() for f in eval_out.flags) or any(
+            ind.get("signal") == "suspicious_prompt_injection" for ind in fraud_out.indicators
+        )
+        has_generic_short = any("vague or non-specific" in f.lower() for f in eval_out.flags)
+
+        questions_next = list(claim.get("questions", []))
+        adaptive_notice: Optional[str] = None
+        is_suspicious = eval_out.is_suspicious or fraud_out.risk_level == "high"
+        suspicion_reasons = [eval_out.suspicion_reason] if eval_out.suspicion_reason else []
+        if fraud_out.indicators:
+            suspicion_reasons.append(fraud_out.summary)
+
+        if (
+            not has_prompt_injection
+            and not has_generic_short
+            and fraud_out.risk_level != "high"
+            and eval_out.insufficient_evidence
+            and attempt_count < max_attempts
+        ):
+            new_status = "needs_more_info"
+            questions_next = self.verification_agent.generate_followup_questions(
+                found_report=found,
+                attempt_number=attempt_count,
+            )
+            adaptive_notice = (
+                f"Additional ownership evidence requested (round {attempt_count} of {max_attempts - 1}). "
+                "Your previous answers did not confirm hidden identifying characteristics."
+            )
+            is_suspicious = False
+        elif attempt_count >= max_attempts and eval_out.insufficient_evidence:
+            new_status = "under_review"
+            is_suspicious = True
+            suspicion_reasons.append("Maximum verification attempts reached without sufficient private proof.")
+        else:
+            new_status = "under_review" if is_suspicious else "submitted"
+
         history = list(claim.get("history", []))
-        history.append({"label": "Verification answers submitted", "at": now})
-        if eval_out.is_suspicious:
+        history.append({"label": f"Verification answers submitted (attempt {attempt_count})", "at": now})
+        if new_status == "needs_more_info":
+            history.append({"label": "Adaptive follow-up questions generated", "at": now})
+        elif is_suspicious:
             history.append({"label": "Flagged for enhanced reviewer inspection", "at": now})
 
         updated_claim = self.repo.update_claim(
             claim["id"],
             {
                 "status": new_status,
-                "answers": answers,
+                "questions": questions_next,
+                "answers": combined_answers,
                 "proof_key": proof_key,
+                "attempt_count": attempt_count,
+                "max_attempts": max_attempts,
                 "evaluation": {
                     "recommendation": eval_out.recommendation,
                     "confidence": eval_out.confidence,
                     "summary": eval_out.summary,
                     "flags": eval_out.flags,
+                    "fraud_risk_score": fraud_out.risk_score,
+                    "fraud_risk_level": fraud_out.risk_level,
+                    "fraud_indicators": fraud_out.indicators,
+                    "adaptive_notice": adaptive_notice,
                 },
-                "is_suspicious": eval_out.is_suspicious,
-                "suspicion_reason": eval_out.suspicion_reason,
+                "is_suspicious": is_suspicious,
+                "suspicion_reason": "; ".join(r for r in suspicion_reasons if r),
                 "updated_at": now,
                 "history": history,
             },
             expected_updated_at=claim["updated_at"],
-            allowed_statuses=("pending",),
+            allowed_statuses=("pending", "needs_more_info"),
         )
         self._finish_exec(
             exec_id,
             t0,
             status="succeeded",
             retry_status=eval_out.retry_status,
-            task=f"Evaluated claim ({eval_out.recommendation})",
-            metadata={"suspicious": eval_out.is_suspicious},
+            task=f"Evaluated claim ({new_status} · risk {fraud_out.risk_level})",
+            metadata={"suspicious": is_suspicious, "attempt": attempt_count},
         )
 
         self.repo.update_match(claim["match_id"], {"status": "under_review", "updated_at": now})
-        self.recovery_agent.mark_verification_submitted(claim["match_id"], now)
+        if new_status != "needs_more_info":
+            self.recovery_agent.mark_verification_submitted(claim["match_id"], now)
 
         self.notification_agent.run(
             NotificationInput(
                 org_id=org_id,
                 user_id=claim["claimant_id"],
                 kind="verification",
-                title="Ownership verification submitted",
-                body=f"Your verification answers for {claim['item_name']} are awaiting administrator review.",
+                title=(
+                    "More verification details requested"
+                    if new_status == "needs_more_info"
+                    else "Ownership verification submitted"
+                ),
+                body=(
+                    f"Please answer the follow-up verification questions for {claim['item_name']}."
+                    if new_status == "needs_more_info"
+                    else f"Your verification answers for {claim['item_name']} are awaiting administrator review."
+                ),
                 report_id=claim["lost_id"],
-                dedupe_key=f"claim-sub:{claim['id']}",
+                dedupe_key=f"claim-sub:{claim['id']}:{attempt_count}",
             )
         )
-        self._upsert_workflow(workflow_id, org_id, claim["claimant_id"], "verification", "succeeded", "Submitted for review", 90)
+        self._upsert_workflow(
+            workflow_id,
+            org_id,
+            claim["claimant_id"],
+            "verification",
+            "succeeded",
+            "Awaiting follow-up answers" if new_status == "needs_more_info" else "Submitted for review",
+            70 if new_status == "needs_more_info" else 90,
+        )
         return updated_claim
 
     def admin_decide_claim(
@@ -785,6 +889,14 @@ class WorkflowOrchestrator:
                     reviewer_id=reviewer_id,
                 )
             )
+            # Record positive feedback outcome on the match for Feedback Intelligence
+            try:
+                self.repo.update_match(
+                    claim["match_id"],
+                    {"feedback_outcome": "confirmed", "feedback_note": "Approved claim recovery", "updated_at": utc_iso()},
+                )
+            except Exception:
+                pass
             self._finish_exec(
                 exec_rec,
                 t_rec,

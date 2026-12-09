@@ -33,7 +33,7 @@ function ClaimForm({
       </div>
       <h2>{claim.itemName}</h2>
       <p>Last updated {dateText(claim.updatedAt)}</p>
-      {claim.status === "pending" ? (
+      {claim.status === "pending" || claim.status === "needs_more_info" ? (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -50,6 +50,17 @@ function ClaimForm({
             );
           }}
         >
+          {claim.adaptiveNotice && (
+            <div className="nested-panel" role="status">
+              <p>
+                <b>Additional evidence requested</b> · {claim.adaptiveNotice}
+              </p>
+              <small>
+                Attempt {(claim.attemptCount ?? 0) + 1} of{" "}
+                {claim.maxAttempts ?? 3}
+              </small>
+            </div>
+          )}
           <div className="privacy-note">
             <LockKeyhole size={18} />
             <p>
@@ -150,7 +161,13 @@ export default function Claims() {
       />
       {id ? (
         <Resource state={one}>
-          {(c) => <ClaimForm key={c.id} claim={c} onSent={one.reload} />}
+          {(c) => (
+            <ClaimForm
+              key={`${c.id}-${c.updatedAt}`}
+              claim={c}
+              onSent={one.reload}
+            />
+          )}
         </Resource>
       ) : (
         <Resource state={list}>

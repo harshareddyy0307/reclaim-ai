@@ -2,6 +2,8 @@ import { useState } from "react";
 import { Check, Clock3, LockKeyhole } from "lucide-react";
 import { recoverySteps, type Recovery, type Page } from "../api/models";
 import { useResource } from "../api/hooks";
+import { t, useLanguage } from "../i18n";
+import { QrCode } from "../components/QrCode";
 import {
   PageTitle,
   Resource,
@@ -12,12 +14,13 @@ import {
 } from "../components/ui";
 export default function Recoveries() {
   const [page, setPage] = useState(1);
+  const lang = useLanguage();
   const state = useResource<Page<Recovery>>("/recoveries?page=" + page);
   return (
     <>
       <PageTitle
-        title="Recovery tracking"
-        subtitle="Follow verified handovers from the initial report to collection."
+        title={t(lang, "recoveryTitle")}
+        subtitle={t(lang, "recoverySub")}
         action={
           <button className="btn small" onClick={state.reload}>
             Refresh status
@@ -53,21 +56,27 @@ export default function Recoveries() {
                   {r.handover && (
                     <section className="nested-panel">
                       <h3>
-                        <LockKeyhole size={17} /> Authorized handover
+                        <LockKeyhole size={17} /> {t(lang, "qrHeading")}
                       </h3>
                       <p>{r.handover.instructions}</p>
-                      <dl className="facts">
-                        <div>
-                          <dt>Collection code</dt>
-                          <dd>
-                            <code>{r.handover.code}</code>
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Expires</dt>
-                          <dd>{dateText(r.handover.expiresAt)}</dd>
-                        </div>
-                      </dl>
+                      <div className="action-row">
+                        <QrCode
+                          value={r.handover.qrPayload || r.handover.code}
+                          label={`Single-use QR code for ${r.itemName}`}
+                        />
+                        <dl className="facts">
+                          <div>
+                            <dt>{t(lang, "manualCode")}</dt>
+                            <dd>
+                              <code>{r.handover.code}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>{t(lang, "expires")}</dt>
+                            <dd>{dateText(r.handover.expiresAt)}</dd>
+                          </div>
+                        </dl>
+                      </div>
                     </section>
                   )}
                 </article>

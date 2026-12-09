@@ -196,6 +196,7 @@ class Repository(Protocol):
         user_id: Optional[str] = None,
         status: str = "",
         dispute_only: bool = False,
+        dispute_status: str = "",
         q: str = "",
         page: int = 1,
         page_size: int = 12,
