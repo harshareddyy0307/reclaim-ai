@@ -241,6 +241,7 @@ def test_intake_validation_media_safety_and_admin_dispute_resolution(tmp_path: P
         intake = IntakeAgent(app.state.repo)
         bad_out = intake.run(
             IntakeInput(
+                org_id="org-default",
                 user_id="u1",
                 kind="weird",
                 name="",

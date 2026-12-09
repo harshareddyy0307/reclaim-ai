@@ -6,7 +6,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from app.dependencies import get_current_user, get_media, get_optional_user, get_repo
+from app.dependencies import assert_same_org, get_current_user, get_media, get_optional_user, get_repo
 from app.models.schemas import UserOut
 from app.storage.base import Repository
 from app.storage.media import MediaStorage
@@ -28,12 +28,17 @@ def get_report_photo(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Image not found."},
         )
-    if report["status"] == "archived":
-        if user is None or (user.role != "admin" and report["user_id"] != user.id):
+    if report["status"] in ("archived", "under_moderation") or report.get("is_flagged"):
+        if user is None or user.orgId != report.get("org_id", "org-default") or (user.role != "admin" and report["user_id"] != user.id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "forbidden", "message": "Access denied."},
             )
+    elif user is not None and user.orgId != report.get("org_id", "org-default"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "cross_tenant_forbidden", "message": "Access denied across organizations."},
+        )
     obj = media.get_object(report["image_key"])
     if not obj:
         raise HTTPException(
@@ -73,6 +78,7 @@ def get_private_proof(
 
     if not rec or not key:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Proof not found."})
+    assert_same_org(rec, user)
     if user.role != "admin" and user.id != owner_id:
         raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Private proof access denied."})
 

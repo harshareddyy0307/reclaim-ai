@@ -1,10 +1,12 @@
-"""Parameterized SQLite repository for local development and automated tests."""
+"""Parameterized, multi-tenant SQLite repository with atomic transactions and retention support."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,7 +15,7 @@ from app.storage.base import ConflictError
 
 
 class SQLiteRepository:
-    """Thread-safe SQLite implementation of Repository with atomic transactions."""
+    """Thread-safe multi-tenant SQLite implementation of Repository."""
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -40,17 +42,46 @@ class SQLiteRepository:
         except sqlite3.Error:
             return False
 
+    def _ensure_column(self, table: str, column: str, col_def: str) -> None:
+        cols = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
     def init_schema(self) -> None:
         ddl = """
+        CREATE TABLE IF NOT EXISTS organizations (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            retention_days INTEGER NOT NULL DEFAULT 90,
+            privacy_policy_version TEXT NOT NULL DEFAULT '2026-12',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS locations (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            campus TEXT NOT NULL,
+            building TEXT NOT NULL DEFAULT '',
+            desk_instructions TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_locations_org ON locations(org_id, active, campus);
+
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             role TEXT NOT NULL CHECK(role IN ('user', 'admin')),
             password_hash TEXT,
             auth_provider TEXT NOT NULL DEFAULT 'local',
+            privacy_consent_version TEXT,
+            privacy_consent_at TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_users_org ON users(org_id);
 
         CREATE TABLE IF NOT EXISTS sessions (
             token_hash TEXT PRIMARY KEY,
@@ -84,6 +115,7 @@ class SQLiteRepository:
 
         CREATE TABLE IF NOT EXISTS image_analyses (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             status TEXT NOT NULL,
             image_hash TEXT,
@@ -96,6 +128,7 @@ class SQLiteRepository:
 
         CREATE TABLE IF NOT EXISTS reports (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             kind TEXT NOT NULL CHECK(kind IN ('lost', 'found')),
             name TEXT NOT NULL,
@@ -118,16 +151,18 @@ class SQLiteRepository:
             ai_attributes_json TEXT,
             status TEXT NOT NULL,
             duplicate_of_id TEXT,
+            fraud_score REAL NOT NULL DEFAULT 0,
+            is_flagged INTEGER NOT NULL DEFAULT 0,
+            flag_reason TEXT NOT NULL DEFAULT '',
+            moderation_status TEXT NOT NULL DEFAULT 'clear',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             timeline_json TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_reports_kind_status_cat ON reports(kind, status, category, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(user_id, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_reports_dup ON reports(user_id, kind, name_norm, date);
 
         CREATE TABLE IF NOT EXISTS matches (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             lost_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
             found_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
             lost_user_id TEXT NOT NULL,
@@ -142,10 +177,10 @@ class SQLiteRepository:
             updated_at TEXT NOT NULL,
             UNIQUE(lost_id, found_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_matches_users ON matches(lost_user_id, found_user_id, created_at DESC);
 
         CREATE TABLE IF NOT EXISTS claims (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
             lost_id TEXT NOT NULL,
             found_id TEXT NOT NULL,
@@ -164,11 +199,10 @@ class SQLiteRepository:
             history_json TEXT NOT NULL,
             UNIQUE(match_id, claimant_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims(claimant_id, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status, is_suspicious, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS notifications (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             kind TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -183,6 +217,7 @@ class SQLiteRepository:
 
         CREATE TABLE IF NOT EXISTS recoveries (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             match_id TEXT NOT NULL UNIQUE REFERENCES matches(id) ON DELETE CASCADE,
             claim_id TEXT,
             lost_id TEXT NOT NULL,
@@ -203,10 +238,10 @@ class SQLiteRepository:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_recoveries_users ON recoveries(claimant_id, finder_id, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS workflows (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             owner_user_id TEXT NOT NULL,
             kind TEXT NOT NULL,
             status TEXT NOT NULL,
@@ -219,6 +254,7 @@ class SQLiteRepository:
 
         CREATE TABLE IF NOT EXISTS agent_executions (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             workflow_id TEXT NOT NULL,
             owner_user_id TEXT NOT NULL,
             agent TEXT NOT NULL,
@@ -230,11 +266,10 @@ class SQLiteRepository:
             progress INTEGER NOT NULL,
             metadata_json TEXT
         );
-        CREATE INDEX IF NOT EXISTS idx_exec_workflow ON agent_executions(workflow_id, started_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_exec_agent ON agent_executions(agent, started_at DESC);
 
         CREATE TABLE IF NOT EXISTS audit_logs (
             id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL DEFAULT 'org-default',
             actor_id TEXT NOT NULL,
             action TEXT NOT NULL,
             target_type TEXT NOT NULL,
@@ -245,6 +280,167 @@ class SQLiteRepository:
         """
         with self._lock:
             self._conn.executescript(ddl)
+            # Safe additive migrations for pre-existing local DBs
+            self._ensure_column("users", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("users", "privacy_consent_version", "TEXT")
+            self._ensure_column("users", "privacy_consent_at", "TEXT")
+            self._ensure_column("image_analyses", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("reports", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("reports", "fraud_score", "REAL NOT NULL DEFAULT 0")
+            self._ensure_column("reports", "is_flagged", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("reports", "flag_reason", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("reports", "moderation_status", "TEXT NOT NULL DEFAULT 'clear'")
+            self._ensure_column("matches", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("claims", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("notifications", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("recoveries", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("workflows", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("agent_executions", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+            self._ensure_column("audit_logs", "org_id", "TEXT NOT NULL DEFAULT 'org-default'")
+
+            self._conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_reports_org_kind_status_cat ON reports(org_id, kind, status, category, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(org_id, user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_reports_dup ON reports(org_id, user_id, kind, name_norm, date);
+                CREATE INDEX IF NOT EXISTS idx_matches_users ON matches(org_id, lost_user_id, found_user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims(org_id, claimant_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(org_id, status, is_suspicious, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_recoveries_users ON recoveries(org_id, claimant_id, finder_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_exec_workflow ON agent_executions(org_id, workflow_id, started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_exec_agent ON agent_executions(org_id, agent, started_at DESC);
+                """
+            )
+
+    # --- Organizations & Locations ---
+
+    @staticmethod
+    def _row_to_org(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        return dict(row) if row else None
+
+    def ensure_organization(self, org: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            existing = self.get_organization(org["id"])
+            if existing:
+                return existing
+            self._conn.execute(
+                """
+                INSERT INTO organizations (id, slug, name, retention_days, privacy_policy_version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    org["id"],
+                    org["slug"],
+                    org["name"],
+                    int(org.get("retention_days", 90)),
+                    org.get("privacy_policy_version", "2026-12"),
+                    org.get("created_at") or utc_iso(),
+                ),
+            )
+            return self.get_organization(org["id"])  # type: ignore[return-value]
+
+    def get_organization(self, org_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
+            return self._row_to_org(row)
+
+    def get_organization_by_slug(self, slug: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM organizations WHERE lower(slug) = ?",
+                (slug.strip().lower(),),
+            ).fetchone()
+            return self._row_to_org(row)
+
+    def list_organizations(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM organizations ORDER BY name ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def update_organization(self, org_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cur = self.get_organization(org_id)
+            if not cur:
+                raise KeyError(org_id)
+            self._conn.execute(
+                """
+                UPDATE organizations SET name = ?, retention_days = ? WHERE id = ?
+                """,
+                (
+                    updates.get("name", cur["name"]),
+                    int(updates.get("retention_days", cur["retention_days"])),
+                    org_id,
+                ),
+            )
+            return self.get_organization(org_id)  # type: ignore[return-value]
+
+    @staticmethod
+    def _row_to_location(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        if not row:
+            return None
+        d = dict(row)
+        d["active"] = bool(d["active"])
+        return d
+
+    def create_location(self, loc: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO locations (id, org_id, campus, building, desk_instructions, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    loc["id"],
+                    loc["org_id"],
+                    loc["campus"],
+                    loc.get("building", ""),
+                    loc.get("desk_instructions", ""),
+                    int(bool(loc.get("active", True))),
+                    loc.get("created_at") or utc_iso(),
+                ),
+            )
+            return self.get_location(loc["id"])  # type: ignore[return-value]
+
+    def get_location(self, loc_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM locations WHERE id = ?", (loc_id,)).fetchone()
+            return self._row_to_location(row)
+
+    def list_locations(self, org_id: str, active_only: bool = True) -> list[dict[str, Any]]:
+        with self._lock:
+            if active_only:
+                rows = self._conn.execute(
+                    "SELECT * FROM locations WHERE org_id = ? AND active = 1 ORDER BY campus ASC, building ASC",
+                    (org_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM locations WHERE org_id = ? ORDER BY active DESC, campus ASC, building ASC",
+                    (org_id,),
+                ).fetchall()
+            return [self._row_to_location(r) for r in rows if r]
+
+    def update_location(self, loc_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cur = self.get_location(loc_id)
+            if not cur:
+                raise KeyError(loc_id)
+            self._conn.execute(
+                """
+                UPDATE locations SET campus = ?, building = ?, desk_instructions = ?, active = ?
+                WHERE id = ?
+                """,
+                (
+                    updates.get("campus", cur["campus"]),
+                    updates.get("building", cur["building"]),
+                    updates.get("desk_instructions", cur["desk_instructions"]),
+                    int(bool(updates.get("active", cur["active"]))),
+                    loc_id,
+                ),
+            )
+            return self.get_location(loc_id)  # type: ignore[return-value]
+
+    # --- Users, Consent, Deletion & Sessions ---
 
     @staticmethod
     def _row_to_user(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
@@ -266,26 +462,181 @@ class SQLiteRepository:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO users (id, name, email, role, password_hash, auth_provider, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users (
+                    id, org_id, name, email, role, password_hash, auth_provider,
+                    privacy_consent_version, privacy_consent_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    org_id = excluded.org_id,
                     name = excluded.name,
                     email = excluded.email,
                     role = excluded.role,
                     password_hash = COALESCE(excluded.password_hash, users.password_hash),
-                    auth_provider = excluded.auth_provider
+                    auth_provider = excluded.auth_provider,
+                    privacy_consent_version = COALESCE(excluded.privacy_consent_version, users.privacy_consent_version),
+                    privacy_consent_at = COALESCE(excluded.privacy_consent_at, users.privacy_consent_at)
                 """,
                 (
                     user["id"],
+                    user.get("org_id", "org-default"),
                     user["name"],
                     user["email"].strip().lower(),
                     user["role"],
                     user.get("password_hash"),
                     user.get("auth_provider", "local"),
+                    user.get("privacy_consent_version"),
+                    user.get("privacy_consent_at"),
                     user.get("created_at") or utc_iso(),
                 ),
             )
             return self.get_user(user["id"])  # type: ignore[return-value]
+
+    def update_user_consent(self, user_id: str, version: str, consented_at: str) -> dict[str, Any]:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET privacy_consent_version = ?, privacy_consent_at = ? WHERE id = ?",
+                (version, consented_at, user_id),
+            )
+            return self.get_user(user_id)  # type: ignore[return-value]
+
+    def export_user_data(self, user_id: str, org_id: str) -> dict[str, Any]:
+        with self._lock:
+            user = self.get_user(user_id)
+            reports, _ = self.list_reports(
+                scope="mine",
+                org_id=org_id,
+                user_id=user_id,
+                page=1,
+                page_size=500,
+                include_archived=True,
+                include_flagged=True,
+            )
+            claims, _ = self.list_claims(org_id=org_id, user_id=user_id, page=1, page_size=500)
+            notes, _ = self.list_notifications(user_id=user_id, page=1, page_size=500)
+            settings = self.get_settings(user_id)
+            return {
+                "exportedAt": utc_iso(),
+                "account": {
+                    "id": user["id"],
+                    "orgId": user.get("org_id", org_id),
+                    "name": user["name"],
+                    "email": user["email"],
+                    "role": user["role"],
+                    "privacyConsentVersion": user.get("privacy_consent_version"),
+                    "privacyConsentAt": user.get("privacy_consent_at"),
+                    "createdAt": user.get("created_at"),
+                }
+                if user
+                else None,
+                "settings": settings,
+                "reports": [
+                    {
+                        "id": r["id"],
+                        "kind": r["kind"],
+                        "name": r["name"],
+                        "category": r["category"],
+                        "campus": r["campus"],
+                        "date": r["date"],
+                        "status": r["status"],
+                        "createdAt": r["created_at"],
+                    }
+                    for r in reports
+                ],
+                "claims": [
+                    {
+                        "id": c["id"],
+                        "matchId": c["match_id"],
+                        "itemName": c["item_name"],
+                        "status": c["status"],
+                        "updatedAt": c["updated_at"],
+                    }
+                    for c in claims
+                ],
+                "notifications": [
+                    {
+                        "id": n["id"],
+                        "kind": n["kind"],
+                        "title": n["title"],
+                        "body": n["body"],
+                        "at": n["at"],
+                        "read": n["read"],
+                    }
+                    for n in notes
+                ],
+            }
+
+    def delete_user_account_data(self, user_id: str, org_id: str, deleted_at: str) -> list[str]:
+        """Atomically delete or scrub user PII and return orphaned media keys for removal."""
+        media_keys: list[str] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rep_rows = self._conn.execute(
+                    "SELECT id, image_key, proof_key FROM reports WHERE user_id = ? AND org_id = ?",
+                    (user_id, org_id),
+                ).fetchall()
+                for rr in rep_rows:
+                    if rr["image_key"]:
+                        media_keys.append(rr["image_key"])
+                    if rr["proof_key"]:
+                        media_keys.append(rr["proof_key"])
+
+                claim_rows = self._conn.execute(
+                    "SELECT id, proof_key FROM claims WHERE claimant_id = ? AND org_id = ?",
+                    (user_id, org_id),
+                ).fetchall()
+                for cr in claim_rows:
+                    if cr["proof_key"]:
+                        media_keys.append(cr["proof_key"])
+
+                # Scrub claimant/finder PII from recoveries referencing this user
+                self._conn.execute(
+                    """
+                    UPDATE recoveries SET
+                        handover_code_enc = NULL,
+                        handover_instructions = 'Account deleted by participant'
+                    WHERE org_id = ? AND (claimant_id = ? OR finder_id = ?)
+                    """,
+                    (org_id, user_id, user_id),
+                )
+                self._conn.execute(
+                    "UPDATE recoveries SET claimant_id = 'deleted-user' WHERE org_id = ? AND claimant_id = ?",
+                    (org_id, user_id),
+                )
+                self._conn.execute(
+                    "UPDATE recoveries SET finder_id = 'deleted-user' WHERE org_id = ? AND finder_id = ?",
+                    (org_id, user_id),
+                )
+                self._conn.execute("DELETE FROM idempotency_keys WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM claims WHERE claimant_id = ? AND org_id = ?", (user_id, org_id))
+                self._conn.execute("DELETE FROM reports WHERE user_id = ? AND org_id = ?", (user_id, org_id))
+                self._conn.execute("DELETE FROM image_analyses WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM user_settings WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+                self._conn.execute(
+                    """
+                    INSERT INTO audit_logs (id, org_id, actor_id, action, target_type, target_id, details_json, at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"aud-{uuid.uuid4().hex[:12]}",
+                        org_id,
+                        "privacy-workflow",
+                        "user_account_deleted",
+                        "user",
+                        "redacted",
+                        json.dumps({"media_objects_queued": len(media_keys)}),
+                        deleted_at,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return media_keys
 
     def create_session(self, session: dict[str, Any]) -> None:
         with self._lock:
@@ -375,11 +726,12 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO image_analyses
-                (id, user_id, status, image_hash, suggestions_json, visual_features_json, message, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, org_id, user_id, status, image_hash, suggestions_json, visual_features_json, message, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
+                    record.get("org_id", "org-default"),
                     record["user_id"],
                     record["status"],
                     record.get("image_hash"),
@@ -427,6 +779,7 @@ class SQLiteRepository:
                 return None
             return {
                 "id": row["id"],
+                "org_id": row["org_id"],
                 "user_id": row["user_id"],
                 "status": row["status"],
                 "image_hash": row["image_hash"],
@@ -443,6 +796,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "user_id": row["user_id"],
             "kind": row["kind"],
             "name": row["name"],
@@ -465,6 +819,10 @@ class SQLiteRepository:
             "ai_attributes": json.loads(row["ai_attributes_json"]) if row["ai_attributes_json"] else None,
             "status": row["status"],
             "duplicate_of_id": row["duplicate_of_id"],
+            "fraud_score": float(row["fraud_score"]),
+            "is_flagged": bool(row["is_flagged"]),
+            "flag_reason": row["flag_reason"],
+            "moderation_status": row["moderation_status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "timeline": json.loads(row["timeline_json"]),
@@ -475,15 +833,17 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO reports (
-                    id, user_id, kind, name, name_norm, category, brand, colour,
+                    id, org_id, user_id, kind, name, name_norm, category, brand, colour,
                     description, campus, building, location, date, time,
                     image_key, image_hash, proof_key, private_features, private_marks,
                     visual_features_json, ai_attributes_json, status, duplicate_of_id,
+                    fraud_score, is_flagged, flag_reason, moderation_status,
                     created_at, updated_at, timeline_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report["id"],
+                    report.get("org_id", "org-default"),
                     report["user_id"],
                     report["kind"],
                     report["name"],
@@ -506,6 +866,10 @@ class SQLiteRepository:
                     json.dumps(report["ai_attributes"]) if report.get("ai_attributes") is not None else None,
                     report["status"],
                     report.get("duplicate_of_id"),
+                    float(report.get("fraud_score", 0.0)),
+                    int(bool(report.get("is_flagged", False))),
+                    report.get("flag_reason", ""),
+                    report.get("moderation_status", "clear"),
                     report["created_at"],
                     report["updated_at"],
                     json.dumps(report.get("timeline", [])),
@@ -540,6 +904,9 @@ class SQLiteRepository:
                     """
                     UPDATE reports SET
                         status = ?,
+                        is_flagged = ?,
+                        flag_reason = ?,
+                        moderation_status = ?,
                         timeline_json = ?,
                         visual_features_json = ?,
                         ai_attributes_json = ?,
@@ -548,6 +915,9 @@ class SQLiteRepository:
                     """,
                     (
                         updates.get("status", cur["status"]),
+                        int(bool(updates.get("is_flagged", cur.get("is_flagged", False)))),
+                        updates.get("flag_reason", cur.get("flag_reason", "")),
+                        updates.get("moderation_status", cur.get("moderation_status", "clear")),
                         json.dumps(timeline),
                         json.dumps(visual) if visual is not None else None,
                         json.dumps(ai_attr) if ai_attr is not None else None,
@@ -565,6 +935,7 @@ class SQLiteRepository:
         self,
         *,
         scope: str,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         kind: str = "",
         category: str = "",
@@ -573,14 +944,21 @@ class SQLiteRepository:
         page: int = 1,
         page_size: int = 12,
         include_archived: bool = False,
+        include_flagged: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
         if scope == "mine":
             clauses.append("user_id = ?")
             params.append(user_id)
-        elif not include_archived:
-            clauses.append("status != 'archived'")
+        else:
+            if not include_archived:
+                clauses.append("status != 'archived'")
+            if not include_flagged:
+                clauses.append("is_flagged = 0 AND moderation_status != 'removed'")
         if kind:
             clauses.append("kind = ?")
             params.append(kind)
@@ -609,6 +987,7 @@ class SQLiteRepository:
     def list_match_candidates(
         self,
         *,
+        org_id: str,
         target_kind: str,
         category: str,
         limit: int = 50,
@@ -617,18 +996,22 @@ class SQLiteRepository:
             rows = self._conn.execute(
                 """
                 SELECT * FROM reports
-                WHERE kind = ?
+                WHERE org_id = ?
+                  AND kind = ?
                   AND status IN ('open', 'matched')
+                  AND is_flagged = 0
+                  AND moderation_status != 'removed'
                   AND (category = ? OR category = 'Other' OR ? = 'Other')
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (target_kind, category, category, limit),
+                (org_id, target_kind, category, category, limit),
             ).fetchall()
             return [self._row_to_report(r) for r in rows if r]
 
     def find_user_duplicate_reports(
         self,
+        org_id: str,
         user_id: str,
         kind: str,
         name_norm: str,
@@ -638,10 +1021,10 @@ class SQLiteRepository:
             rows = self._conn.execute(
                 """
                 SELECT * FROM reports
-                WHERE user_id = ? AND kind = ? AND name_norm = ? AND date = ? AND status != 'archived'
+                WHERE org_id = ? AND user_id = ? AND kind = ? AND name_norm = ? AND date = ? AND status != 'archived'
                 ORDER BY created_at DESC LIMIT 5
                 """,
-                (user_id, kind, name_norm, date),
+                (org_id, user_id, kind, name_norm, date),
             ).fetchall()
             return [self._row_to_report(r) for r in rows if r]
 
@@ -651,6 +1034,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "lost_id": row["lost_id"],
             "found_id": row["found_id"],
             "lost_user_id": row["lost_user_id"],
@@ -670,9 +1054,9 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO matches (
-                    id, lost_id, found_id, lost_user_id, found_user_id, category,
+                    id, org_id, lost_id, found_id, lost_user_id, found_user_id, category,
                     score, strength, status, metrics_json, explanation_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(lost_id, found_id) DO UPDATE SET
                     score = excluded.score,
                     strength = excluded.strength,
@@ -682,6 +1066,7 @@ class SQLiteRepository:
                 """,
                 (
                     match["id"],
+                    match.get("org_id", "org-default"),
                     match["lost_id"],
                     match["found_id"],
                     match["lost_user_id"],
@@ -734,6 +1119,7 @@ class SQLiteRepository:
     def list_matches(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         strength: str = "",
         category: str = "",
@@ -745,6 +1131,9 @@ class SQLiteRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("m.org_id = ?")
+            params.append(org_id)
         if user_id is not None:
             clauses.append("(m.lost_user_id = ? OR m.found_user_id = ?)")
             params.extend([user_id, user_id])
@@ -795,6 +1184,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "match_id": row["match_id"],
             "lost_id": row["lost_id"],
             "found_id": row["found_id"],
@@ -824,14 +1214,15 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO claims (
-                    id, match_id, lost_id, found_id, claimant_id, item_name,
+                    id, org_id, match_id, lost_id, found_id, claimant_id, item_name,
                     status, questions_json, private_reference_json, answers_json,
                     proof_key, evaluation_json, is_suspicious, suspicion_reason,
                     created_at, updated_at, history_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     claim["id"],
+                    claim.get("org_id", "org-default"),
                     claim["match_id"],
                     claim["lost_id"],
                     claim["found_id"],
@@ -930,7 +1321,6 @@ class SQLiteRepository:
                 if cur["status"] not in ("submitted", "under_review"):
                     raise ConflictError(f"Claim cannot be approved from status '{cur['status']}'.")
 
-                # Ensure no other claim for the same found_id or lost_id is already approved
                 existing_approved = self._conn.execute(
                     "SELECT id FROM claims WHERE (found_id = ? OR lost_id = ?) AND status = 'approved' AND id != ?",
                     (cur["found_id"], cur["lost_id"], claim_id),
@@ -942,19 +1332,12 @@ class SQLiteRepository:
                 history.append({"label": f"Claim approved by reviewer {reviewer_id}", "at": approved_at})
 
                 self._conn.execute(
-                    """
-                    UPDATE claims SET status = 'approved', is_suspicious = 0, updated_at = ?, history_json = ?
-                    WHERE id = ?
-                    """,
+                    "UPDATE claims SET status = 'approved', is_suspicious = 0, updated_at = ?, history_json = ? WHERE id = ?",
                     (approved_at, json.dumps(history), claim_id),
                 )
 
-                # Reject competing open claims for the same found item
                 competing = self._conn.execute(
-                    """
-                    SELECT id, claimant_id, history_json FROM claims
-                    WHERE found_id = ? AND id != ? AND status IN ('pending', 'submitted', 'under_review')
-                    """,
+                    "SELECT id, claimant_id, history_json FROM claims WHERE found_id = ? AND id != ? AND status IN ('pending', 'submitted', 'under_review')",
                     (cur["found_id"], claim_id),
                 ).fetchall()
                 rejected_claimants: list[str] = []
@@ -967,7 +1350,6 @@ class SQLiteRepository:
                     )
                     rejected_claimants.append(comp["claimant_id"])
 
-                # Close the match & update report statuses
                 self._conn.execute(
                     "UPDATE matches SET status = 'closed', updated_at = ? WHERE id = ?",
                     (approved_at, cur["match_id"]),
@@ -982,26 +1364,17 @@ class SQLiteRepository:
                             (json.dumps(tl), approved_at, rep_id),
                         )
 
-                # Upsert recovery record
                 existing_rec = self._conn.execute(
-                    "SELECT id, events_json FROM recoveries WHERE match_id = ?",
+                    "SELECT id FROM recoveries WHERE match_id = ?",
                     (recovery["match_id"],),
                 ).fetchone()
                 if existing_rec:
                     self._conn.execute(
                         """
                         UPDATE recoveries SET
-                            claim_id = ?,
-                            claimant_id = ?,
-                            collection_status = ?,
-                            events_json = ?,
-                            handover_instructions = ?,
-                            handover_code_hash = ?,
-                            handover_code_enc = ?,
-                            handover_expires_at = ?,
-                            handover_attempts = 0,
-                            handover_redeemed_at = NULL,
-                            updated_at = ?
+                            claim_id = ?, claimant_id = ?, collection_status = ?, events_json = ?,
+                            handover_instructions = ?, handover_code_hash = ?, handover_code_enc = ?,
+                            handover_expires_at = ?, handover_attempts = 0, handover_redeemed_at = NULL, updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -1023,15 +1396,16 @@ class SQLiteRepository:
                     self._conn.execute(
                         """
                         INSERT INTO recoveries (
-                            id, match_id, claim_id, lost_id, found_id, claimant_id, finder_id,
+                            id, org_id, match_id, claim_id, lost_id, found_id, claimant_id, finder_id,
                             item_name, collection_status, events_json, handover_instructions,
                             handover_code_hash, handover_code_enc, handover_expires_at,
                             handover_attempts, handover_redeemed_at, dispute_status, dispute_reason,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'none', '', ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'none', '', ?, ?)
                         """,
                         (
                             rec_id,
+                            recovery.get("org_id", cur.get("org_id", "org-default")),
                             recovery["match_id"],
                             claim_id,
                             recovery["lost_id"],
@@ -1062,6 +1436,7 @@ class SQLiteRepository:
     def list_claims(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         status: str = "",
         suspicious_only: bool = False,
@@ -1071,6 +1446,9 @@ class SQLiteRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
         if user_id is not None:
             clauses.append("claimant_id = ?")
             params.append(user_id)
@@ -1099,6 +1477,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "user_id": row["user_id"],
             "kind": row["kind"],
             "title": row["title"],
@@ -1120,11 +1499,12 @@ class SQLiteRepository:
                     return self._row_to_notification(existing)  # type: ignore[return-value]
             self._conn.execute(
                 """
-                INSERT INTO notifications (id, user_id, kind, title, body, report_id, dedupe_key, at, read)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO notifications (id, org_id, user_id, kind, title, body, report_id, dedupe_key, at, read)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     notification["id"],
+                    notification.get("org_id", "org-default"),
                     notification["user_id"],
                     notification["kind"],
                     notification["title"],
@@ -1187,6 +1567,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "match_id": row["match_id"],
             "claim_id": row["claim_id"],
             "lost_id": row["lost_id"],
@@ -1216,15 +1597,16 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO recoveries (
-                    id, match_id, claim_id, lost_id, found_id, claimant_id, finder_id,
+                    id, org_id, match_id, claim_id, lost_id, found_id, claimant_id, finder_id,
                     item_name, collection_status, events_json, handover_instructions,
                     handover_code_hash, handover_code_enc, handover_expires_at,
                     handover_attempts, handover_redeemed_at, dispute_status, dispute_reason,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     recovery["id"],
+                    recovery.get("org_id", "org-default"),
                     recovery["match_id"],
                     recovery.get("claim_id"),
                     recovery["lost_id"],
@@ -1363,6 +1745,7 @@ class SQLiteRepository:
     def list_recoveries(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         status: str = "",
         dispute_only: bool = False,
@@ -1372,6 +1755,9 @@ class SQLiteRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
         if user_id is not None:
             clauses.append("(claimant_id = ? OR finder_id = ?)")
             params.extend([user_id, user_id])
@@ -1398,8 +1784,8 @@ class SQLiteRepository:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO workflows (id, owner_user_id, kind, status, current_step, progress, error_message, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO workflows (id, org_id, owner_user_id, kind, status, current_step, progress, error_message, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     current_step = excluded.current_step,
@@ -1409,6 +1795,7 @@ class SQLiteRepository:
                 """,
                 (
                     workflow["id"],
+                    workflow.get("org_id", "org-default"),
                     workflow["owner_user_id"],
                     workflow["kind"],
                     workflow["status"],
@@ -1432,6 +1819,7 @@ class SQLiteRepository:
             return None
         return {
             "id": row["id"],
+            "org_id": row["org_id"],
             "workflow_id": row["workflow_id"],
             "owner_user_id": row["owner_user_id"],
             "agent": row["agent"],
@@ -1449,12 +1837,13 @@ class SQLiteRepository:
             self._conn.execute(
                 """
                 INSERT INTO agent_executions (
-                    id, workflow_id, owner_user_id, agent, status, task,
+                    id, org_id, workflow_id, owner_user_id, agent, status, task,
                     started_at, duration_ms, retry_status, progress, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     execution["id"],
+                    execution.get("org_id", "org-default"),
                     execution["workflow_id"],
                     execution["owner_user_id"],
                     execution["agent"],
@@ -1504,6 +1893,7 @@ class SQLiteRepository:
     def list_executions(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         agent: str = "",
         workflow_id: str = "",
@@ -1514,6 +1904,9 @@ class SQLiteRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
         if user_id is not None:
             clauses.append("owner_user_id = ?")
             params.append(user_id)
@@ -1540,22 +1933,34 @@ class SQLiteRepository:
             ).fetchall()
             return [self._row_to_execution(r) for r in rows if r], int(total)
 
-    def list_workflow_ids(self, user_id: Optional[str] = None) -> list[str]:
-        with self._lock:
-            if user_id is not None:
-                rows = self._conn.execute(
-                    "SELECT DISTINCT workflow_id FROM agent_executions WHERE owner_user_id = ? ORDER BY started_at DESC LIMIT 50",
-                    (user_id,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT DISTINCT workflow_id FROM agent_executions ORDER BY started_at DESC LIMIT 50"
-                ).fetchall()
-            return [r["workflow_id"] for r in rows]
-
-    def summarize_executions(self, user_id: Optional[str] = None, workflow_id: str = "") -> list[dict[str, Any]]:
+    def list_workflow_ids(self, org_id: Optional[str] = None, user_id: Optional[str] = None) -> list[str]:
         clauses: list[str] = []
         params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
+        if user_id is not None:
+            clauses.append("owner_user_id = ?")
+            params.append(user_id)
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT DISTINCT workflow_id FROM agent_executions {where_sql} ORDER BY started_at DESC LIMIT 50",
+                params,
+            ).fetchall()
+            return [r["workflow_id"] for r in rows]
+
+    def summarize_executions(
+        self,
+        org_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        workflow_id: str = "",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if org_id is not None:
+            clauses.append("org_id = ?")
+            params.append(org_id)
         if user_id is not None:
             clauses.append("owner_user_id = ?")
             params.append(user_id)
@@ -1574,11 +1979,12 @@ class SQLiteRepository:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, details_json, at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO audit_logs (id, org_id, actor_id, action, target_type, target_id, details_json, at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry["id"],
+                    entry.get("org_id", "org-default"),
                     entry["actor_id"],
                     entry["action"],
                     entry["target_type"],
@@ -1588,23 +1994,23 @@ class SQLiteRepository:
                 ),
             )
 
-    def get_user_dashboard_counts(self, user_id: str) -> dict[str, int]:
+    def get_user_dashboard_counts(self, org_id: str, user_id: str) -> dict[str, int]:
         with self._lock:
             active_reports = self._conn.execute(
-                "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status IN ('open', 'matched', 'recovery_pending')",
-                (user_id,),
+                "SELECT COUNT(*) FROM reports WHERE org_id = ? AND user_id = ? AND status IN ('open', 'matched', 'recovery_pending', 'under_moderation')",
+                (org_id, user_id),
             ).fetchone()[0]
             potential_matches = self._conn.execute(
-                "SELECT COUNT(*) FROM matches WHERE (lost_user_id = ? OR found_user_id = ?) AND status != 'closed'",
-                (user_id, user_id),
+                "SELECT COUNT(*) FROM matches WHERE org_id = ? AND (lost_user_id = ? OR found_user_id = ?) AND status != 'closed'",
+                (org_id, user_id, user_id),
             ).fetchone()[0]
             pending_verification = self._conn.execute(
-                "SELECT COUNT(*) FROM claims WHERE claimant_id = ? AND status IN ('pending', 'submitted', 'under_review')",
-                (user_id,),
+                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND claimant_id = ? AND status IN ('pending', 'submitted', 'under_review')",
+                (org_id, user_id),
             ).fetchone()[0]
             recovered_items = self._conn.execute(
-                "SELECT COUNT(*) FROM recoveries WHERE (claimant_id = ? OR finder_id = ?) AND collection_status = 'Item returned'",
-                (user_id, user_id),
+                "SELECT COUNT(*) FROM recoveries WHERE org_id = ? AND (claimant_id = ? OR finder_id = ?) AND collection_status = 'Item returned'",
+                (org_id, user_id, user_id),
             ).fetchone()[0]
             return {
                 "activeReports": int(active_reports),
@@ -1613,20 +2019,24 @@ class SQLiteRepository:
                 "recoveredItems": int(recovered_items),
             }
 
-    def get_admin_statistics(self) -> dict[str, Any]:
+    def get_admin_statistics(self, org_id: str) -> dict[str, Any]:
         with self._lock:
-            reports_count = self._conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0]
+            reports_count = self._conn.execute("SELECT COUNT(*) FROM reports WHERE org_id = ?", (org_id,)).fetchone()[0]
             open_claims = self._conn.execute(
-                "SELECT COUNT(*) FROM claims WHERE status IN ('pending', 'submitted', 'under_review')"
+                "SELECT COUNT(*) FROM claims WHERE org_id = ? AND status IN ('pending', 'submitted', 'under_review')",
+                (org_id,),
             ).fetchone()[0]
             awaiting_recovery = self._conn.execute(
-                "SELECT COUNT(*) FROM recoveries WHERE collection_status != 'Item returned'"
+                "SELECT COUNT(*) FROM recoveries WHERE org_id = ? AND collection_status != 'Item returned'",
+                (org_id,),
             ).fetchone()[0]
             disputes = self._conn.execute(
-                "SELECT COUNT(*) FROM recoveries WHERE dispute_status != 'none'"
+                "SELECT COUNT(*) FROM recoveries WHERE org_id = ? AND dispute_status != 'none'",
+                (org_id,),
             ).fetchone()[0]
             cat_rows = self._conn.execute(
-                "SELECT category, COUNT(*) as cnt FROM reports GROUP BY category ORDER BY cnt DESC, category ASC"
+                "SELECT category, COUNT(*) as cnt FROM reports WHERE org_id = ? GROUP BY category ORDER BY cnt DESC, category ASC",
+                (org_id,),
             ).fetchall()
             return {
                 "reports": int(reports_count),
@@ -1635,3 +2045,88 @@ class SQLiteRepository:
                 "disputes": int(disputes),
                 "byCategory": [{"label": r["category"], "count": int(r["cnt"])} for r in cat_rows],
             }
+
+    def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:
+        """Enforce organization data retention policy and return summary + media keys to purge."""
+        now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+        cutoff_iso = utc_iso(now_dt - timedelta(days=retention_days))
+        media_keys: list[str] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur_sess = self._conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso,))
+                purged_sessions = cur_sess.rowcount
+
+                # Archive stale open/matched reports older than retention_days
+                cur_arch = self._conn.execute(
+                    """
+                    UPDATE reports SET status = 'archived', updated_at = ?
+                    WHERE org_id = ? AND status IN ('open', 'matched', 'under_moderation') AND created_at < ?
+                    """,
+                    (now_iso, org_id, cutoff_iso),
+                )
+                archived_reports = cur_arch.rowcount
+
+                # Scrub private proof keys from archived/returned reports past retention_days
+                stale_proofs = self._conn.execute(
+                    """
+                    SELECT id, proof_key FROM reports
+                    WHERE org_id = ? AND status IN ('archived', 'returned') AND updated_at < ? AND proof_key IS NOT NULL
+                    """,
+                    (org_id, cutoff_iso),
+                ).fetchall()
+                for row in stale_proofs:
+                    media_keys.append(row["proof_key"])
+                    self._conn.execute(
+                        "UPDATE reports SET proof_key = NULL, private_features = '', private_marks = '' WHERE id = ?",
+                        (row["id"],),
+                    )
+
+                # Scrub expired handover encrypted codes
+                self._conn.execute(
+                    """
+                    UPDATE recoveries SET handover_code_enc = NULL, collection_status = 'Handover expired'
+                    WHERE org_id = ? AND collection_status = 'Handover ready' AND handover_expires_at < ?
+                    """,
+                    (org_id, now_iso),
+                )
+
+                cur_notif = self._conn.execute(
+                    "DELETE FROM notifications WHERE org_id = ? AND read = 1 AND at < ?",
+                    (org_id, cutoff_iso),
+                )
+                purged_notifications = cur_notif.rowcount
+
+                cur_cache = self._conn.execute("DELETE FROM ai_cache WHERE created_at < ?", (cutoff_iso,))
+                purged_cache = cur_cache.rowcount
+
+                self._conn.execute(
+                    """
+                    INSERT INTO audit_logs (id, org_id, actor_id, action, target_type, target_id, details_json, at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"aud-{uuid.uuid4().hex[:12]}",
+                        org_id,
+                        "retention-worker",
+                        "retention_sweep",
+                        "organization",
+                        org_id,
+                        json.dumps({"retention_days": retention_days, "archived_reports": archived_reports}),
+                        now_iso,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return (
+            {
+                "purgedSessions": int(purged_sessions),
+                "archivedReports": int(archived_reports),
+                "scrubbedMedia": len(media_keys),
+                "purgedNotifications": int(purged_notifications),
+                "purgedAiCache": int(purged_cache),
+            },
+            media_keys,
+        )

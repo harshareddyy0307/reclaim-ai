@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.dependencies import get_current_user, get_repo, to_match_out
+from app.dependencies import assert_same_org, get_current_user, get_repo, to_match_out
 from app.models.schemas import MatchOut, PageOut, UserOut
 from app.storage.base import Repository
 
@@ -23,6 +23,7 @@ def list_matches(
 ) -> PageOut:
     page_size = 12
     rows, total = repo.list_matches(
+        org_id=user.orgId,
         user_id=user.id,
         strength=strength,
         category=category,
@@ -51,6 +52,7 @@ def get_match(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Match not found."},
         )
+    assert_same_org(m, user)
     if user.role != "admin" and user.id not in (m["lost_user_id"], m["found_user_id"]):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

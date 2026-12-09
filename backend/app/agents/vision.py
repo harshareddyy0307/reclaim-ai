@@ -17,6 +17,7 @@ class VisionInput:
     color_histogram: list[float]
     width: int
     height: int
+    user_id: str = "system"
     run_gemini: bool = True
 
 
@@ -60,6 +61,7 @@ class VisionIntelligenceAgent:
             image_bytes=payload.image_bytes,
             mime_type=payload.mime_type,
             image_hash=payload.image_hash,
+            user_id=payload.user_id,
         )
         if not res.ok:
             return VisionOutput(

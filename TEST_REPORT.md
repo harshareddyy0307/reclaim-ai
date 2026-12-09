@@ -6,16 +6,16 @@ All tests below were executed directly against the current repository state afte
 
 | Suite | Command | Scope | Result |
 | --- | --- | --- | --- |
-| Backend Pytest + Coverage | `.\.venv\Scripts\python.exe -m pytest -v --cov=app --cov-report=term-missing` (in `backend/`) | Unit, security, concurrency, Gemini resilience, matching, media, benchmark, API integration | **31 passed, 0 failed** (`12.86s`) |
-| Backend Code Coverage | `pytest-cov` (`source = ["app"]`, excluding `app/storage/firestore_repo.py`) | 2,901 statements across 27 modules | **90%** total coverage |
-| Frontend Unit & A11y | `npm test` (in `frontend/`) | Vitest + Testing Library + `axe-core` | **10 passed, 0 failed** (`2.39s`) |
+| Backend Pytest + Coverage | `.\.venv\Scripts\python.exe -m pytest -v --cov=app --cov-report=term-missing` (in `backend/`) | Unit, security, multi-tenancy, privacy/retention, concurrency, Gemini resilience & quotas, matching, media, load & benchmark, API integration | **36 passed, 0 failed** (`16.64s`) |
+| Backend Code Coverage | `pytest-cov` (`source = ["app"]`, excluding `app/storage/firestore_repo.py`) | 3,498 statements across backend modules (347 missed) | **90%** total coverage |
+| Frontend Unit & A11y | `npm test` (in `frontend/`) | Vitest + Testing Library + `axe-core` | **10 passed, 0 failed** |
 | Frontend Lint & Types | `npm run lint`, `npm run format:check`, `npm run build` | ESLint, Prettier, TypeScript `tsc --noEmit`, Vite production bundle | **0 errors** |
 | Demo Browser + Axe Suite | `npm run test:browser` against `vite --mode demo` + `vite preview` | 16 `axe-core` WCAG A/AA audits, contrast measurement, desktop + 320px/375px/768px/1024px/1920px layouts | **Passed (`16` axe audits, `0` violations)** |
-| Full-Stack Playwright E2E | `npm run test:e2e` (`frontend/tests/e2e_fullstack.mjs`) against live `uvicorn` + `frontend/dist` | Two independent members + admin: Lost → Found → AI Match → Notification → Claim → Admin Approve → Handover Code (invalid + valid) → Returned + 9 `axe-core` audits | **Passed (`9` integrated axe audits, `0` violations)** |
+| Full-Stack Playwright E2E | `npm run test:e2e` (`frontend/tests/e2e_fullstack.mjs`) against live `uvicorn` + `frontend/dist` | Two independent members + admin: Lost → Found → AI Match → Notification → Claim → Admin Approve → Handover Code (invalid + valid) → Returned + `/app/settings` + `/admin/locations` + 11 `axe-core` audits | **Passed (`11` integrated axe audits, `0` violations)** |
 
 ---
 
-## 2. Backend Pytest Breakdown (31 Tests)
+## 2. Backend Pytest Breakdown (36 Tests)
 
 - **Authentication & Security (`tests/test_auth_security.py` — 7 tests)**:
   - Unauthenticated 401 boundaries across all private endpoints.
@@ -51,8 +51,14 @@ All tests below were executed directly against the current repository state afte
 - **Admin Sections, Edge Cases & SPA (`tests/test_admin_analytics.py`, `tests/test_coverage_paths.py` — 5 tests)**:
   - All 7 admin sections + `/api/admin/statistics`, stale `expectedUpdatedAt` `409` rejection, archived report media privacy, SPA fallback vs JSON 404 on `/api/*`.
   - Form login POST with CSRF cookie, mocked Firebase ID token verification, `clear_flag`, `under_review`, `reject`, `open_dispute`, `resolve_dispute`, and `LocalMediaStorage` path-traversal rejection.
-- **Performance Benchmark (`tests/test_benchmark.py` — 1 test)**:
+- **Performance & Load Testing (`tests/test_benchmark.py`, `tests/test_load_representative.py` — 2 tests)**:
   - Seeded 30 Electronics found reports, verified bounded candidate matching + intake (`< 2000 ms`) and `GET /api/matches` read (`< 500 ms`). Standalone 50-candidate benchmark measured `232.16 ms` intake+matching and `8.43 ms` `GET /api/matches`.
+  - `test_load_representative.py` seeded `120` reports and ran `40` concurrent operations (`POST /api/reports/lost`, `GET /api/reports`, `GET /api/matches`): measured `p50=23.50ms`, `p95=501.62ms`, `p99=538.48ms`, `throughput=43.8 req/s`, `0%` error rate.
+- **Production Upgrades (`tests/test_production_features.py` — 4 tests)**:
+  - Multi-organization isolation & cross-tenant access blocking (`403`/`404` on `/api/reports/:id`, `/api/matches`, `/api/admin/*`) + venue location management (`/api/orgs`, `/api/admin/locations*`) + `/api/ready`.
+  - Privacy consent recording (`/api/privacy/status`, `/api/privacy/consent`), personal data export (`/api/privacy/export`), DELETE-confirmed account deletion (`/api/privacy/delete-account`), and admin retention sweep (`/api/admin/retention/run`).
+  - Fraudulent report moderation (`under_moderation` hold + `approve_report` / `remove_report`), per-user AI daily quota enforcement, and `/api/admin/metrics` + `StructuredJsonFormatter` sensitive redaction.
+  - Live SQLite backup + `.sha256` manifest verification + `PRAGMA integrity_check` restore (`backend/scripts/backup_sqlite.py`).
 
 ---
 
@@ -61,7 +67,7 @@ All tests below were executed directly against the current repository state afte
 Measured in headless Chromium (`tests/browser.mjs`):
 - **Dark theme**: body text `18.55:1`, secondary text `8.49:1`, accent on raised `7.44:1`, white on primary button `5.37:1`.
 - **Light theme**: body text `16.59:1`, secondary text `7.43:1`, accent on raised `6.13:1`, white on primary button `5.37:1`.
-- **Axe-core WCAG 2.0 / 2.1 / 2.2 A & AA**: `16` demo/boundary audits + `9` live integrated full-stack audits passed with `0` violations.
+- **Axe-core WCAG 2.0 / 2.1 / 2.2 A & AA**: `16` demo/boundary audits + `11` live integrated full-stack audits passed with `0` violations.
 - **Responsive & Motion**: Verified zero horizontal overflow across `320px`, `375px`, `768px`, `1024px`, `1280px`, `1440px`, and `1920px` viewports with `reducedMotion: "reduce"`.
 
 ---

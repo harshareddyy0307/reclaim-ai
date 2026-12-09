@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.config import Settings
 from app.dependencies import (
+    assert_same_org,
     enforce_csrf,
     enforce_rate_limit,
     get_app_settings,
@@ -29,7 +30,7 @@ def list_recoveries(
     repo: Repository = Depends(get_repo),
 ) -> PageOut:
     page_size = 12
-    rows, total = repo.list_recoveries(user_id=user.id, page=page, page_size=page_size)
+    rows, total = repo.list_recoveries(org_id=user.orgId, user_id=user.id, page=page, page_size=page_size)
     return PageOut(
         items=[to_recovery_out(r, user.id, settings).model_dump() for r in rows],
         total=total,
@@ -58,6 +59,7 @@ def redeem_handover_code(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Recovery record not found."},
         )
+    assert_same_org(rec, user)
     # Only an administrator or the designated finder may verify and redeem the claimant's code
     if user.role != "admin" and rec["finder_id"] != user.id:
         raise HTTPException(

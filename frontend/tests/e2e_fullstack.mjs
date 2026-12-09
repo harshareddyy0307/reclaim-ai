@@ -304,6 +304,25 @@ try {
     .waitFor();
   await runAxe(ownerPage, "Agent activity integrated");
 
+  // 7b. Settings privacy & organization panel check
+  await ownerPage.goto(base + "/app/settings");
+  await ownerPage
+    .getByRole("heading", { name: "Organization & privacy", exact: true })
+    .waitFor();
+  await runAxe(ownerPage, "Settings privacy integrated");
+
+  // 7c. Admin locations & retention policy check
+  await adminPage
+    .getByRole("navigation")
+    .getByRole("link", { name: "Locations & policy" })
+    .click();
+  await adminPage
+    .getByRole("heading", { name: "Locations & policy", exact: true })
+    .waitFor();
+  await runAxe(adminPage, "Admin locations & policy integrated");
+  await adminPage.getByRole("button", { name: "Run retention sweep" }).click();
+  await adminPage.getByText(/Retention sweep complete/).waitFor();
+
   // 8. Mobile 320px viewport responsiveness check
   await ownerPage.setViewportSize({ width: 320, height: 740 });
   await ownerPage.goto(base + "/app");

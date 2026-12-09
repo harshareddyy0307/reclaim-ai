@@ -6,12 +6,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Runtime settings for ReclaimAI backend."""
+    """Runtime settings for ReclaimAI production and development."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     environment: Literal["development", "test", "production"] = "development"
     port: int = 8000
     host: str = "0.0.0.0"
+    log_format: Literal["json", "text"] = "json"
+    log_level: str = "INFO"
+
+    # Multi-organization & Privacy Policy
+    default_org_id: str = "org-default"
+    default_org_name: str = "ReclaimAI Campus"
+    default_retention_days: int = 90
+    privacy_policy_version: str = "2026-12"
+    retention_cron_secret: str = ""
 
     # Security & Auth
     secret_key: str = Field(
@@ -60,11 +69,13 @@ class Settings(BaseSettings):
     max_image_dimension: int = 4096
     normalized_image_max_dimension: int = 1600
 
-    # Gemini AI
+    # Gemini AI & Cost Controls
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_timeout_seconds: float = 15.0
     gemini_max_retries: int = 2
+    daily_ai_quota_per_user: int = 25
+    daily_ai_quota_global: int = 1000
 
     # Matching Engine Weights (must sum to 1.0)
     weight_visual: float = 0.35
@@ -85,11 +96,6 @@ class Settings(BaseSettings):
 
     # Frontend static assets
     frontend_dist_dir: str = "../frontend/dist"
-
-    @field_validator("environment")
-    @classmethod
-    def check_prod_secret(cls, v: str) -> str:
-        return v
 
     @property
     def admin_email_set(self) -> set[str]:

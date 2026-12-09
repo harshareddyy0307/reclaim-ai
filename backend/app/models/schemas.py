@@ -66,6 +66,89 @@ class UserOut(BaseModel):
     name: str
     email: str
     role: Literal["user", "admin"]
+    orgId: str = "org-default"
+    orgName: str = "ReclaimAI Campus"
+    privacyConsentVersion: Optional[str] = None
+    privacyConsentAt: Optional[str] = None
+
+
+class OrganizationOut(BaseModel):
+    id: str
+    slug: str
+    name: str
+    retentionDays: int
+    privacyPolicyVersion: str
+
+
+class VenueLocationOut(BaseModel):
+    id: str
+    orgId: str
+    campus: str
+    building: str
+    deskInstructions: str
+    active: bool
+    createdAt: str
+
+
+class CreateLocationRequest(BaseModel):
+    campus: str = Field(min_length=2, max_length=140)
+    building: str = Field(default="", max_length=140)
+    deskInstructions: str = Field(default="", max_length=300)
+
+
+class UpdateLocationRequest(BaseModel):
+    campus: Optional[str] = Field(default=None, min_length=2, max_length=140)
+    building: Optional[str] = Field(default=None, max_length=140)
+    deskInstructions: Optional[str] = Field(default=None, max_length=300)
+    active: Optional[bool] = None
+
+
+class UpdateOrganizationRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=140)
+    retentionDays: Optional[int] = Field(default=None, ge=7, le=3650)
+
+
+class PrivacyStatusOut(BaseModel):
+    policyVersion: str
+    consentedVersion: Optional[str] = None
+    consentedAt: Optional[str] = None
+    retentionDays: int
+    orgId: str
+    orgName: str
+
+
+class ConsentRequest(BaseModel):
+    accepted: bool
+    version: str = Field(min_length=1, max_length=32)
+
+
+class DeleteAccountRequest(BaseModel):
+    confirmation: str = Field(min_length=1, max_length=32)
+    password: Optional[str] = Field(default=None, max_length=200)
+
+
+class RetentionSweepOut(BaseModel):
+    orgId: str
+    purgedSessions: int
+    archivedReports: int
+    scrubbedMedia: int
+    purgedNotifications: int
+    purgedAiCache: int
+    ranAt: str
+
+
+class MetricsOut(BaseModel):
+    requestsTotal: int
+    errors4xx: int
+    errors5xx: int
+    avgLatencyMs: float
+    aiCallsToday: int
+    aiCacheHits: int
+    aiFailures: int
+    fraudFlaggedTotal: int
+    retentionSweepsTotal: int
+    dbOk: bool
+    mediaOk: bool
 
 
 class EventEntry(BaseModel):

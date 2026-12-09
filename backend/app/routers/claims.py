@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.config import Settings
 from app.dependencies import (
+    assert_same_org,
     enforce_csrf,
     enforce_rate_limit,
     get_app_settings,
@@ -41,6 +42,7 @@ async def create_claim(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Match not found."},
         )
+    assert_same_org(match, user)
     # Only the lost-item reporter (or admin testing) may initiate an ownership claim on this match
     if match["lost_user_id"] != user.id:
         raise HTTPException(
@@ -63,7 +65,7 @@ def list_claims(
     repo: Repository = Depends(get_repo),
 ) -> PageOut:
     page_size = 12
-    rows, total = repo.list_claims(user_id=user.id, page=page, page_size=page_size)
+    rows, total = repo.list_claims(org_id=user.orgId, user_id=user.id, page=page, page_size=page_size)
     return PageOut(
         items=[to_claim_out(c).model_dump() for c in rows],
         total=total,
@@ -84,6 +86,7 @@ def get_claim(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Claim not found."},
         )
+    assert_same_org(claim, user)
     if claim["claimant_id"] != user.id and user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -111,6 +114,7 @@ async def submit_claim(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Claim not found."},
         )
+    assert_same_org(claim, user)
     if claim["claimant_id"] != user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

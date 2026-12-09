@@ -15,6 +15,7 @@ from app.models.schemas import (
     GeminiVerificationQuestionsSchema,
     GeminiVisionSchema,
 )
+from app.observability import OperationalMetrics
 from app.security import detect_prompt_injection, sanitize_text
 from app.storage.base import Repository
 
@@ -34,9 +35,15 @@ class GeminiCallResult:
 class GeminiService:
     """Wrapper around Google GenAI SDK enforcing timeouts, retries, caching, and prompt-injection defense."""
 
-    def __init__(self, settings: Settings, repo: Repository) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        repo: Repository,
+        metrics: Optional[OperationalMetrics] = None,
+    ) -> None:
         self.settings = settings
         self.repo = repo
+        self.metrics = metrics
         self._client = None
 
     def _get_client(self):
@@ -73,13 +80,16 @@ class GeminiService:
         image_bytes: bytes,
         mime_type: str,
         image_hash: str,
+        user_id: str = "system",
     ) -> GeminiCallResult:
-        """Analyze an item image with content-hash caching and strict schema validation."""
+        """Analyze an item image with content-hash caching, daily cost quotas, and strict schema validation."""
         cache_key = f"vision:{VISION_CACHE_VERSION}:{self.settings.gemini_model}:{image_hash}"
         cached = self.repo.get_ai_cache(cache_key)
         if cached is not None:
             try:
                 validated = GeminiVisionSchema.model_validate(cached)
+                if self.metrics:
+                    self.metrics.record_ai_cache_hit()
                 return GeminiCallResult(
                     ok=True,
                     data=validated.model_dump(),
@@ -98,6 +108,20 @@ class GeminiService:
                 retry_status="Not configured",
                 error_message="Gemini vision service is not configured in this environment.",
             )
+
+        if self.metrics:
+            allowed, quota_msg = self.metrics.consume_ai_quota(
+                user_id,
+                self.settings.daily_ai_quota_per_user,
+                self.settings.daily_ai_quota_global,
+            )
+            if not allowed:
+                return GeminiCallResult(
+                    ok=False,
+                    attempts=0,
+                    retry_status="Quota exceeded",
+                    error_message=quota_msg,
+                )
 
         from google.genai import types
 
@@ -127,6 +151,8 @@ class GeminiService:
 
         raw_text, attempts, retry_status, err = await self._invoke_with_retry(_call)
         if raw_text is None:
+            if self.metrics:
+                self.metrics.record_ai_failure()
             return GeminiCallResult(
                 ok=False,
                 attempts=attempts,
@@ -138,6 +164,8 @@ class GeminiService:
             parsed = json.loads(raw_text)
             validated = GeminiVisionSchema.model_validate(parsed)
         except (json.JSONDecodeError, ValidationError):
+            if self.metrics:
+                self.metrics.record_ai_failure()
             return GeminiCallResult(
                 ok=False,
                 attempts=attempts,

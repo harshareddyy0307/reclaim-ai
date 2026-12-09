@@ -1,13 +1,13 @@
-"""Administrator review, statistics, atomic actions, and dispute management endpoints."""
+"""Organization-scoped administrator review, moderation, statistics, and dispute management."""
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.dependencies import (
+    assert_same_org,
     enforce_csrf,
     enforce_rate_limit,
     get_orchestrator,
@@ -31,7 +31,7 @@ from app.storage.base import ConflictError, Repository
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 _SECTION_STATUSES: dict[str, list[str]] = {
-    "reports": ["open", "matched", "recovery_pending", "returned", "archived"],
+    "reports": ["open", "under_moderation", "matched", "recovery_pending", "returned", "archived"],
     "matches": ["open", "under_review", "closed"],
     "claims": ["pending", "submitted", "under_review", "approved", "rejected"],
     "suspicious": ["pending", "submitted", "under_review", "approved", "rejected"],
@@ -54,6 +54,17 @@ def _validate_section(section: str) -> None:
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Unknown administration section."},
         )
+
+
+def _report_actions(r: dict[str, Any]) -> list[AdminActionItem]:
+    if r["status"] == "under_moderation" or r.get("is_flagged"):
+        return [
+            AdminActionItem(id="approve_report", label="Approve report"),
+            AdminActionItem(id="remove_report", label="Remove report"),
+        ]
+    if r["status"] in ("open", "matched"):
+        return [AdminActionItem(id="archive", label="Archive report")]
+    return []
 
 
 def _claim_actions(c: dict[str, Any], suspicious_view: bool = False) -> list[AdminActionItem]:
@@ -103,7 +114,7 @@ def get_admin_statistics(
     admin: UserOut = Depends(require_admin),
     repo: Repository = Depends(get_repo),
 ) -> AdminStatisticsOut:
-    return AdminStatisticsOut(**repo.get_admin_statistics())
+    return AdminStatisticsOut(**repo.get_admin_statistics(admin.orgId))
 
 
 @router.get("/{section}")
@@ -124,31 +135,30 @@ def list_admin_section(
     if section == "reports":
         rows, total = repo.list_reports(
             scope="public",
+            org_id=admin.orgId,
             kind=kind,
             q=q,
             status=status_filter,
             page=page,
             page_size=page_size,
             include_archived=True,
+            include_flagged=True,
         )
         for r in rows:
-            acts = (
-                [AdminActionItem(id="archive", label="Archive report")]
-                if r["status"] in ("open", "matched")
-                else []
-            )
+            cat_label = f"{r['kind']} · Flagged" if r.get("is_flagged") else r["kind"]
             items.append(
                 AdminRecordOut(
                     id=r["id"],
                     title=r["name"],
-                    category=r["kind"],
+                    category=cat_label,
                     status=r["status"],
                     updatedAt=r["updated_at"],
-                    actions=acts,
+                    actions=_report_actions(r),
                 ).model_dump()
             )
     elif section == "matches":
         rows, total = repo.list_matches(
+            org_id=admin.orgId,
             status=status_filter,
             q=q,
             page=page,
@@ -156,11 +166,7 @@ def list_admin_section(
         )
         for m in rows:
             lost = repo.get_report(m["lost_id"])
-            acts = (
-                [AdminActionItem(id="close", label="Close match")]
-                if m["status"] != "closed"
-                else []
-            )
+            acts = [AdminActionItem(id="close", label="Close match")] if m["status"] != "closed" else []
             items.append(
                 AdminRecordOut(
                     id=m["id"],
@@ -173,6 +179,7 @@ def list_admin_section(
             )
     elif section in ("claims", "suspicious"):
         rows, total = repo.list_claims(
+            org_id=admin.orgId,
             status=status_filter,
             suspicious_only=(section == "suspicious"),
             q=q,
@@ -192,6 +199,7 @@ def list_admin_section(
             )
     elif section == "recoveries":
         rows, total = repo.list_recoveries(
+            org_id=admin.orgId,
             status=status_filter,
             q=q,
             page=page,
@@ -210,6 +218,7 @@ def list_admin_section(
             )
     elif section == "disputes":
         rows, total = repo.list_recoveries(
+            org_id=admin.orgId,
             dispute_only=True,
             q=q,
             page=page,
@@ -236,6 +245,7 @@ def list_admin_section(
             )
     elif section == "executions":
         rows, total = repo.list_executions(
+            org_id=admin.orgId,
             status=status_filter,
             q=q,
             page=page,
@@ -275,24 +285,24 @@ def get_admin_detail(
         r = repo.get_report(record_id)
         if not r:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Report not found."})
-        acts = (
-            [AdminActionItem(id="archive", label="Archive report")]
-            if r["status"] in ("open", "matched")
-            else []
-        )
+        assert_same_org(r, admin)
         return AdminDetailOut(
             id=r["id"],
             title=r["name"],
             category=r["kind"],
             status=r["status"],
             updatedAt=r["updated_at"],
-            actions=acts,
+            actions=_report_actions(r),
             summary=r["description"],
             details=[
                 AdminDetailField(label="Category", value=r["category"]),
                 AdminDetailField(label="Location", value=f"{r['campus']} · {r['building'] or 'Unspecified'}"),
                 AdminDetailField(label="Reported date", value=f"{r['date']} {r['time']}".strip()),
                 AdminDetailField(label="Duplicate flag", value=r.get("duplicate_of_id") or "None"),
+                AdminDetailField(
+                    label="Moderation status",
+                    value=f"{r.get('moderation_status', 'clear')} (score {int(round(r.get('fraud_score', 0)))}; {r.get('flag_reason') or 'none'})",
+                ),
             ],
             history=[EventEntry(label=e["label"], at=e["at"]) for e in r.get("timeline", [])],
         )
@@ -301,6 +311,7 @@ def get_admin_detail(
         m = repo.get_match(record_id)
         if not m:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Match not found."})
+        assert_same_org(m, admin)
         lost = repo.get_report(m["lost_id"])
         found = repo.get_report(m["found_id"])
         acts = [AdminActionItem(id="close", label="Close match")] if m["status"] != "closed" else []
@@ -327,8 +338,8 @@ def get_admin_detail(
         c = repo.get_claim(record_id)
         if not c:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Claim not found."})
+        assert_same_org(c, admin)
         ev = c.get("evaluation") or {}
-        # Never expose expected verification answers; show reviewer assessment and claimant submission summary
         details = [
             AdminDetailField(label="Match ID", value=c["match_id"]),
             AdminDetailField(label="AI recommendation", value=str(ev.get("recommendation", "Pending submission"))),
@@ -355,6 +366,7 @@ def get_admin_detail(
         r = repo.get_recovery(record_id)
         if not r:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Recovery not found."})
+        assert_same_org(r, admin)
         return AdminDetailOut(
             id=r["id"],
             title=r["item_name"],
@@ -372,8 +384,7 @@ def get_admin_detail(
             history=[EventEntry(label=e["label"], at=e["at"]) for e in r.get("events", [])],
         )
 
-    # executions
-    rows, _ = repo.list_executions(q=record_id, page=1, page_size=5)
+    rows, _ = repo.list_executions(org_id=admin.orgId, q=record_id, page=1, page_size=5)
     e = next((x for x in rows if x["id"] == record_id), None)
     if not e:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Execution log not found."})
@@ -415,25 +426,22 @@ def perform_admin_action(
             rep = repo.get_report(record_id)
             if not rep:
                 raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Report not found."})
+            assert_same_org(rep, admin)
+            if payload.action in ("approve_report", "remove_report"):
+                updated = orchestrator.moderate_report(
+                    report=rep,
+                    action=payload.action,
+                    expected_updated_at=payload.expectedUpdatedAt,
+                    moderator_id=admin.id,
+                )
+                return {"status": updated["status"]}
             if payload.action != "archive" or rep["status"] in ("archived", "returned"):
                 raise ConflictError("Report cannot be archived in its current status.")
-            tl = list(rep["timeline"])
-            tl.append({"label": f"Archived by administrator {admin.id}", "at": now})
-            updated = repo.update_report(
-                record_id,
-                {"status": "archived", "timeline": tl, "updated_at": now},
+            updated = orchestrator.moderate_report(
+                report=rep,
+                action="archive",
                 expected_updated_at=payload.expectedUpdatedAt,
-            )
-            repo.append_audit_log(
-                {
-                    "id": f"aud-{uuid.uuid4().hex[:12]}",
-                    "actor_id": admin.id,
-                    "action": "report_archived",
-                    "target_type": "report",
-                    "target_id": record_id,
-                    "details": {},
-                    "at": now,
-                }
+                moderator_id=admin.id,
             )
             return {"status": updated["status"]}
 
@@ -441,6 +449,7 @@ def perform_admin_action(
             m = repo.get_match(record_id)
             if not m:
                 raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Match not found."})
+            assert_same_org(m, admin)
             if payload.action != "close" or m["status"] == "closed":
                 raise ConflictError("Match cannot be closed.")
             updated = repo.update_match(
@@ -454,6 +463,7 @@ def perform_admin_action(
             claim = repo.get_claim(record_id)
             if not claim:
                 raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Claim not found."})
+            assert_same_org(claim, admin)
             updated = orchestrator.admin_decide_claim(
                 claim=claim,
                 action=payload.action,
@@ -466,10 +476,11 @@ def perform_admin_action(
             rec = repo.get_recovery(record_id)
             if not rec:
                 raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Recovery not found."})
+            assert_same_org(rec, admin)
             if payload.action == "redeem_handover":
                 if not payload.code:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail={"code": "code_required", "message": "Enter the handover collection code."},
                     )
                 updated = orchestrator.redeem_handover(
@@ -518,6 +529,6 @@ def perform_admin_action(
         ) from exc
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "validation_failed", "message": str(exc)},
         ) from exc

@@ -82,6 +82,30 @@ ReclaimAI deploys as a **single container service** on Google Cloud Run:
 
 ---
 
+- **Cost Controls & Scaling Guardrails**:
+  - Cloud Run bounds: `--min-instances 0 --max-instances 5 --concurrency 80 --cpu 1 --memory 1Gi`.
+  - Gemini AI budgets: `DAILY_AI_QUOTA_PER_USER=25`, `DAILY_AI_QUOTA_GLOBAL=1000`, plus free SHA-256 content-hash cache hits (`ai_cache`) and Pillow image resizing (`<= 1600px`).
+  - GCS Object Lifecycle: configure a 90-day transition/deletion rule on `gs://PROJECT_ID-reclaim-media` matching `retentionDays`.
+  - Firestore TTL: configure Firestore TTL policies on `reclaim_sessions.expires_at` and `reclaim_ai_cache.created_at`.
+
+## Database Backup and Recovery
+
+- **SQLite (Local / Single-Node)**: Use [backend/scripts/backup_sqlite.py](backend/scripts/backup_sqlite.py):
+  ```bash
+  python backend/scripts/backup_sqlite.py backup --db backend/data/reclaim.db --out backups/reclaim.db
+  python backend/scripts/backup_sqlite.py restore --backup backups/reclaim.db --target backend/data/reclaim.db
+  ```
+  The script uses SQLite's online `Connection.backup()` API, writes a `.sha256` manifest, and verifies `PRAGMA integrity_check` before restoring.
+- **Production Firestore & GCS**:
+  - Enable Firestore Point-in-Time Recovery (PITR) and scheduled daily exports:
+    ```bash
+    gcloud firestore databases update --type=firestore-native --enable-pitr
+    gcloud firestore export gs://PROJECT_ID-reclaim-backups/firestore/$(date +%Y%m%d)
+    ```
+  - Enable GCS bucket object versioning (`gcloud storage buckets update gs://PROJECT_ID-reclaim-media --versioning`) for accidental-deletion recovery.
+
+---
+
 ## Post-Deployment Verification (Smoke Tests)
 
 1. `curl -i https://SERVICE_URL/api/health` -> expect `200 OK` with `"status":"ok"`, `"storage":"firestore"`, `"media":"gcs"`.

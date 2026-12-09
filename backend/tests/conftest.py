@@ -49,6 +49,11 @@ def test_settings(tmp_path: Path) -> Settings:
     )
 
 
+@pytest.fixture(autouse=True)
+def _clean_rate_limiter() -> None:
+    rate_limiter.reset()
+
+
 @pytest.fixture()
 def app(test_settings: Settings):
     rate_limiter.reset()

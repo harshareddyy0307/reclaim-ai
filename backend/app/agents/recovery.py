@@ -67,6 +67,7 @@ class RecoveryCoordinationAgent:
         ]
         record = {
             "id": f"rec-{uuid.uuid4().hex[:12]}",
+            "org_id": payload.match.get("org_id", payload.lost_report.get("org_id", "org-default")),
             "match_id": payload.match["id"],
             "claim_id": None,
             "lost_id": payload.match["lost_id"],
@@ -129,6 +130,7 @@ class RecoveryCoordinationAgent:
 
         recovery_payload = {
             "id": existing_rec["id"] if existing_rec else f"rec-{uuid.uuid4().hex[:12]}",
+            "org_id": claim.get("org_id", match.get("org_id", "org-default")),
             "match_id": match["id"],
             "lost_id": claim["lost_id"],
             "found_id": claim["found_id"],

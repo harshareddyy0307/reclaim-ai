@@ -28,8 +28,8 @@ def get_dashboard(
     user: UserOut = Depends(get_current_user),
     repo: Repository = Depends(get_repo),
 ) -> DashboardOut:
-    counts = repo.get_user_dashboard_counts(user.id)
-    my_reports, _ = repo.list_reports(scope="mine", user_id=user.id, page=1, page_size=20)
+    counts = repo.get_user_dashboard_counts(user.orgId, user.id)
+    my_reports, _ = repo.list_reports(scope="mine", org_id=user.orgId, user_id=user.id, page=1, page_size=20)
     notes, _ = repo.list_notifications(user_id=user.id, page=1, page_size=10)
 
     activity: list[EventEntry] = []

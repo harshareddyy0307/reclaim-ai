@@ -21,6 +21,7 @@ from app.models.schemas import (
     UserOut,
     VerificationQuestionOut,
 )
+from app.observability import OperationalMetrics
 from app.security import (
     client_ip,
     decrypt_handover_code,
@@ -50,15 +51,39 @@ def get_orchestrator(request: Request) -> WorkflowOrchestrator:
     return request.app.state.orchestrator
 
 
+def get_metrics(request: Request) -> OperationalMetrics:
+    return request.app.state.metrics
+
+
+def assert_same_org(record: dict[str, Any], user: UserOut) -> None:
+    """Enforce strict tenant boundary across organizations."""
+    rec_org = record.get("org_id", "org-default")
+    if rec_org != user.orgId:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "cross_tenant_forbidden", "message": "Access denied across organizations."},
+        )
+
+
 def enforce_csrf(request: Request, settings: Settings = Depends(get_app_settings)) -> None:
     verify_csrf_and_origin(request, settings)
 
 
-def enforce_rate_limit(bucket: str, limit: Optional[int] = None, use_mutation_limit: bool = False):
+def enforce_rate_limit(
+    bucket: str,
+    limit: Optional[int] = None,
+    use_mutation_limit: bool = False,
+    use_auth_limit: bool = False,
+):
     def _dep(request: Request, settings: Settings = Depends(get_app_settings)) -> None:
-        max_req = limit if limit is not None else (
-            settings.rate_limit_mutation_rpm if use_mutation_limit else settings.rate_limit_default_rpm
-        )
+        if limit is not None:
+            max_req = limit
+        elif use_auth_limit:
+            max_req = settings.rate_limit_auth_rpm
+        elif use_mutation_limit:
+            max_req = settings.rate_limit_mutation_rpm
+        else:
+            max_req = settings.rate_limit_default_rpm
         key = f"{bucket}:{client_ip(request)}"
         allowed, retry_after = rate_limiter.check(key, max_req, settings.rate_limit_window_seconds)
         if not allowed:
@@ -97,11 +122,18 @@ def get_optional_user(
     user = repo.get_user(sess["user_id"])
     if not user:
         return None
+    org_id = user.get("org_id", settings.default_org_id)
+    org = repo.get_organization(org_id)
+    org_name = org["name"] if org else settings.default_org_name
     return UserOut(
         id=user["id"],
         name=user["name"],
         email=user["email"],
         role="admin" if user["role"] == "admin" else "user",
+        orgId=org_id,
+        orgName=org_name,
+        privacyConsentVersion=user.get("privacy_consent_version"),
+        privacyConsentAt=user.get("privacy_consent_at"),
     )
 
 

@@ -1,4 +1,4 @@
-"""Intake Agent: validates, normalizes, sanitizes, and checks duplicate reports."""
+"""Intake Agent: validates, normalizes, detects duplicates, and scores fraudulent report signals."""
 
 from __future__ import annotations
 
@@ -11,9 +11,16 @@ from app.models.schemas import VALID_CATEGORIES
 from app.security import detect_prompt_injection, sanitize_text
 from app.storage.base import Repository
 
+_URL_OR_SCAM_RE = re.compile(
+    r"(?:https?://|bit\.ly/|tinyurl\.com/|t\.me/|wa\.me/|telegram|whatsapp\s+me|send\s+money|wire\s+transfer|crypto|gift\s*card)",
+    re.I,
+)
+_REPEAT_CHARS_RE = re.compile(r"(.)\1{6,}")
+
 
 @dataclass(frozen=True)
 class IntakeInput:
+    org_id: str
     user_id: str
     kind: str
     name: str
@@ -36,12 +43,15 @@ class IntakeOutput:
     normalized: dict[str, str]
     name_norm: str
     duplicate_of_id: Optional[str] = None
+    fraud_score: float = 0.0
+    is_flagged: bool = False
+    flag_reason: str = ""
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
 class IntakeAgent:
-    """Validates, normalizes, and prepares lost/found reports."""
+    """Validates, normalizes, and moderates lost/found reports."""
 
     name = "Intake Agent"
 
@@ -51,6 +61,8 @@ class IntakeAgent:
     def run(self, payload: IntakeInput) -> IntakeOutput:
         errors: list[str] = []
         warnings: list[str] = []
+        flag_reasons: list[str] = []
+        fraud_score = 0.0
 
         kind = payload.kind.strip().lower()
         if kind not in ("lost", "found"):
@@ -99,18 +111,38 @@ class IntakeAgent:
         ):
             if detect_prompt_injection(val):
                 warnings.append(f"Untrusted instruction-like text neutralized in {field_label}.")
+                fraud_score += 50.0
+                flag_reasons.append(f"Prompt-injection text in {field_label}")
+
+        combined_public = f"{item_name} {description} {campus} {location}"
+        if _URL_OR_SCAM_RE.search(combined_public):
+            fraud_score += 50.0
+            flag_reasons.append("Suspicious external link or payment solicitation")
+
+        if description and (_REPEAT_CHARS_RE.search(description) or len(description) < 4):
+            fraud_score += 40.0
+            flag_reasons.append("Low-quality or repetitive spam content")
 
         name_norm = re.sub(r"[^a-z0-9]+", " ", item_name.lower()).strip()
         duplicate_of_id: Optional[str] = None
         if not errors:
-            dups = self.repo.find_user_duplicate_reports(payload.user_id, kind, name_norm, date_val)
+            dups = self.repo.find_user_duplicate_reports(
+                payload.org_id, payload.user_id, kind, name_norm, date_val
+            )
             if dups:
                 duplicate_of_id = dups[0]["id"]
                 warnings.append(f"Potential duplicate of existing report {duplicate_of_id}.")
+                if len(dups) >= 2:
+                    fraud_score += 40.0
+                    flag_reasons.append("Repeated duplicate submission burst")
+
+        fraud_score = min(100.0, fraud_score)
+        is_flagged = fraud_score >= 40.0
 
         return IntakeOutput(
             valid=len(errors) == 0,
             normalized={
+                "org_id": payload.org_id,
                 "kind": kind,
                 "name": item_name,
                 "category": category,
@@ -127,6 +159,9 @@ class IntakeAgent:
             },
             name_norm=name_norm,
             duplicate_of_id=duplicate_of_id,
+            fraud_score=fraud_score,
+            is_flagged=is_flagged,
+            flag_reason="; ".join(dict.fromkeys(flag_reasons)),
             warnings=warnings,
             errors=errors,
         )

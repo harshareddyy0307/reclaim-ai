@@ -18,6 +18,7 @@ class NotificationInput:
     title: str
     body: str
     report_id: str
+    org_id: str = "org-default"
     dedupe_key: Optional[str] = None
     respect_preferences: bool = True
 
@@ -47,6 +48,7 @@ class NotificationAgent:
 
         record = {
             "id": f"notif-{uuid.uuid4().hex[:12]}",
+            "org_id": payload.org_id,
             "user_id": payload.user_id,
             "kind": payload.kind,
             "title": payload.title[:160],

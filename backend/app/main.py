@@ -1,10 +1,11 @@
-"""FastAPI application entrypoint, security middleware, and SPA static serving."""
+"""FastAPI application entrypoint, security & telemetry middleware, and SPA static serving."""
 
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -15,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import Settings, get_settings
+from app.observability import OperationalMetrics, configure_logging
 from app.routers import (
     admin,
     agents,
@@ -25,6 +27,8 @@ from app.routers import (
     matches,
     media,
     notifications,
+    organizations,
+    privacy,
     recoveries,
     reports,
 )
@@ -35,21 +39,28 @@ from app.storage.media import create_media_storage
 logger = logging.getLogger("reclaimai")
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach OWASP security headers and safe cache controls."""
+class SecurityAndTelemetryMiddleware(BaseHTTPMiddleware):
+    """Attach OWASP security headers, request IDs, structured access logs, and metrics."""
 
-    def __init__(self, app, settings: Settings) -> None:
+    def __init__(self, app, settings: Settings, metrics: OperationalMetrics) -> None:
         super().__init__(app)
         self.settings = settings
+        self.metrics = metrics
 
     async def dispatch(self, request: Request, call_next):
+        req_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+        t0 = time.perf_counter()
         response: Response = await call_next(request)
+        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+        self.metrics.record_request(response.status_code, duration_ms)
+
+        response.headers["X-Request-ID"] = req_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
-        # CSP tailored for compiled Vite React app + Firebase Auth (when enabled)
         if not request.url.path.startswith("/api/auth/login"):
             response.headers.setdefault(
                 "Content-Security-Policy",
@@ -63,6 +74,18 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         if request.url.path.startswith("/api/"):
             if not request.url.path.startswith("/api/media/reports/"):
                 response.headers.setdefault("Cache-Control", "no-store")
+            log_level = logging.ERROR if response.status_code >= 500 else logging.INFO
+            logger.log(
+                log_level,
+                "http_request",
+                extra={
+                    "request_id": req_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
         elif request.url.path.startswith("/assets/"):
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
@@ -71,23 +94,26 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     """Create and configure the ReclaimAI FastAPI application."""
     settings = custom_settings or get_settings()
+    configure_logging(settings.log_format, settings.log_level)
+    metrics = OperationalMetrics()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         repo = create_repository(settings)
         media_store = create_media_storage(settings)
-        orchestrator = WorkflowOrchestrator(repo, media_store, settings)
+        orchestrator = WorkflowOrchestrator(repo, media_store, settings, metrics=metrics)
         app.state.settings = settings
         app.state.repo = repo
         app.state.media = media_store
         app.state.orchestrator = orchestrator
+        app.state.metrics = metrics
         yield
         if hasattr(repo, "close"):
             repo.close()
 
     app = FastAPI(
         title="ReclaimAI API",
-        version="1.0.0",
+        version="2.0.0",
         docs_url="/api/docs" if settings.environment != "production" else None,
         redoc_url=None,
         openapi_url="/api/openapi.json" if settings.environment != "production" else None,
@@ -103,7 +129,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             allow_headers=["Content-Type", "X-Reclaim-Request", "Idempotency-Key"],
         )
 
-    app.add_middleware(SecurityHeadersMiddleware, settings=settings)
+    app.add_middleware(SecurityAndTelemetryMiddleware, settings=settings, metrics=metrics)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
@@ -132,7 +158,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
-        logger.exception("Unhandled server exception on %s", request.url.path)
+        logger.exception("Unhandled server exception", extra={"path": request.url.path})
         return JSONResponse(
             status_code=500,
             content={
@@ -143,10 +169,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             },
         )
 
-    # Register all API routes under /api
     api_routers = [
         health.router,
         auth.router,
+        organizations.router,
+        privacy.router,
         dashboard.router,
         reports.router,
         matches.router,
@@ -160,7 +187,6 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     for r in api_routers:
         app.include_router(r, prefix="/api")
 
-    # Never fall through /api/* to SPA HTML
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def api_not_found(rest: str):
         return JSONResponse(
@@ -168,7 +194,6 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             content={"error": {"code": "not_found", "message": "API endpoint not found."}},
         )
 
-    # Serve compiled React frontend if present
     dist_dir = settings.resolved_frontend_dist
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
         assets_dir = dist_dir / "assets"
@@ -180,7 +205,6 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         @app.get("/{full_path:path}")
         async def spa_fallback(full_path: str):
-            # Serve static root files (e.g. robots.txt) if directly present inside dist
             if full_path:
                 candidate = (dist_dir / full_path).resolve()
                 if str(candidate).startswith(str(dist_dir)) and candidate.is_file():

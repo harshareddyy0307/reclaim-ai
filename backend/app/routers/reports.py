@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from app.agents.intake import IntakeInput
 from app.config import Settings
 from app.dependencies import (
+    assert_same_org,
     enforce_csrf,
     enforce_rate_limit,
     get_app_settings,
@@ -64,8 +65,10 @@ def list_reports(
     scope: str = Query(default="public", pattern="^(public|mine)$"),
     kind: str = Query(default=""),
     category: str = Query(default=""),
+    orgId: str = Query(default=""),
     q: str = Query(default="", max_length=140),
     page: int = Query(default=1, ge=1, le=500),
+    settings: Settings = Depends(get_app_settings),
     user: Optional[UserOut] = Depends(get_optional_user),
     repo: Repository = Depends(get_repo),
 ) -> PageOut:
@@ -76,12 +79,15 @@ def list_reports(
         )
     if kind and kind not in ("lost", "found"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "validation_failed", "message": "Invalid report kind filter."},
         )
+    # Signed-in users are strictly scoped to their own organization; signed-out public browse uses selected org or default
+    target_org = user.orgId if user is not None else (orgId.strip() or settings.default_org_id)
     page_size = 12
     items, total = repo.list_reports(
         scope=scope,
+        org_id=target_org,
         user_id=user.id if user else None,
         kind=kind,
         category=category,
@@ -109,11 +115,12 @@ def get_report(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Report not found."},
         )
+    assert_same_org(report, user)
 
     authorized = report["user_id"] == user.id or user.role == "admin"
     if not authorized:
         # Also authorize if user participates in a match or notification referencing this report
-        matches, _ = repo.list_matches(user_id=user.id, page=1, page_size=200)
+        matches, _ = repo.list_matches(org_id=user.orgId, user_id=user.id, page=1, page_size=200)
         if any(m["lost_id"] == report_id or m["found_id"] == report_id for m in matches):
             authorized = True
     if not authorized:
@@ -211,8 +218,10 @@ async def _handle_create_report(
             )
 
     intake_out, saved_report = await orchestrator.run_report_submission(
+        org_id=user.orgId,
         user_id=user.id,
         intake_input=IntakeInput(
+            org_id=user.orgId,
             user_id=user.id,
             kind=kind,
             name=name,
@@ -370,7 +379,7 @@ async def analyze_image(
     raw = await image.read()
     processed = _safe_process_upload(raw, settings)
     assert processed is not None
-    result = await orchestrator.run_image_analysis(user_id=user.id, processed=processed)
+    result = await orchestrator.run_image_analysis(org_id=user.orgId, user_id=user.id, processed=processed)
     return ImageAnalysisOut(
         id=result["id"],
         status=result["status"],
@@ -391,6 +400,7 @@ def get_image_analysis(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Analysis job not found."},
         )
+    assert_same_org(rec, user)
     if rec["user_id"] != user.id and user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

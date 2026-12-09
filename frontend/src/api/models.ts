@@ -3,6 +3,34 @@ export interface User {
   name: string;
   email: string;
   role: "user" | "admin";
+  orgId?: string;
+  orgName?: string;
+  privacyConsentVersion?: string | null;
+  privacyConsentAt?: string | null;
+}
+export interface Organization {
+  id: string;
+  slug: string;
+  name: string;
+  retentionDays: number;
+  privacyPolicyVersion: string;
+}
+export interface VenueLocation {
+  id: string;
+  orgId: string;
+  campus: string;
+  building: string;
+  deskInstructions: string;
+  active: boolean;
+  createdAt: string;
+}
+export interface PrivacyStatus {
+  policyVersion: string;
+  consentedVersion: string | null;
+  consentedAt: string | null;
+  retentionDays: number;
+  orgId: string;
+  orgName: string;
 }
 export const categories = [
   "Accessories",

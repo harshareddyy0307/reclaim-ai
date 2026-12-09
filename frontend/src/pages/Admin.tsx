@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useLocation, Link } from "react-router-dom";
 import { Gate } from "./Workspace";
 import { useResource, useAction } from "../api/hooks";
-import { post } from "../api/client";
+import { post, request } from "../api/client";
 import type {
   Page,
   AdminDetail,
   AdminRecord,
   AdminStatistics,
+  Organization,
+  VenueLocation,
 } from "../api/models";
 import {
   PageTitle,
@@ -368,6 +370,149 @@ function Records({ section }: { section: string }) {
     </>
   );
 }
+function LocationsAndPolicy() {
+  const org = useResource<Organization>("/admin/organization");
+  const locs = useResource<VenueLocation[]>("/admin/locations");
+  const addAct = useAction();
+  const retAct = useAction();
+  const [campus, setCampus] = useState("");
+  const [building, setBuilding] = useState("");
+  const [desk, setDesk] = useState("");
+  const [notice, setNotice] = useState("");
+
+  function submitLocation(e: FormEvent) {
+    e.preventDefault();
+    void addAct.run(
+      (s) =>
+        post<VenueLocation>(
+          "/admin/locations",
+          {
+            campus: campus.trim(),
+            building: building.trim(),
+            deskInstructions: desk.trim(),
+          },
+          s,
+        ),
+      () => {
+        setCampus("");
+        setBuilding("");
+        setDesk("");
+        setNotice("Location added.");
+        locs.reload();
+      },
+    );
+  }
+
+  return (
+    <>
+      <PageTitle
+        title="Locations & policy"
+        subtitle="Manage organization handover venues and data retention controls."
+      />
+      <Resource state={org}>
+        {(o) => (
+          <section className="panel">
+            <h2>{o.name}</h2>
+            <dl className="facts">
+              <div>
+                <dt>Organization ID</dt>
+                <dd>{o.id}</dd>
+              </div>
+              <div>
+                <dt>Retention window</dt>
+                <dd>{o.retentionDays} days</dd>
+              </div>
+              <div>
+                <dt>Privacy policy version</dt>
+                <dd>{o.privacyPolicyVersion}</dd>
+              </div>
+            </dl>
+            <button
+              type="button"
+              className="btn"
+              disabled={retAct.pending}
+              onClick={() =>
+                retAct.run(
+                  (s) =>
+                    request<{
+                      archivedReports: number;
+                      purgedSessions: number;
+                    }>("/admin/retention/run", { method: "POST", signal: s }),
+                  (res) =>
+                    setNotice(
+                      `Retention sweep complete · ${res.archivedReports} archived, ${res.purgedSessions} expired sessions purged.`,
+                    ),
+                )
+              }
+            >
+              {retAct.pending ? "Running sweep…" : "Run retention sweep"}
+            </button>
+            {retAct.error && <Problem error={new Error(retAct.error)} />}
+          </section>
+        )}
+      </Resource>
+      <form className="panel" onSubmit={submitLocation}>
+        <h2>Add venue location</h2>
+        <div className="fields">
+          <label>
+            Campus or venue *
+            <input
+              required
+              value={campus}
+              onChange={(e) => setCampus(e.target.value)}
+              placeholder="North campus"
+            />
+          </label>
+          <label>
+            Building
+            <input
+              value={building}
+              onChange={(e) => setBuilding(e.target.value)}
+              placeholder="Library"
+            />
+          </label>
+          <label className="wide">
+            Collection desk instructions
+            <input
+              value={desk}
+              onChange={(e) => setDesk(e.target.value)}
+              placeholder="Ground floor security desk"
+            />
+          </label>
+        </div>
+        {addAct.error && <Problem error={new Error(addAct.error)} />}
+        <div className="action-row">
+          <button className="btn primary" disabled={addAct.pending}>
+            Add location
+          </button>
+        </div>
+      </form>
+      {notice && <p role="status">{notice}</p>}
+      <Resource state={locs}>
+        {(items) =>
+          items.length ? (
+            <section className="panel">
+              <h2>Configured locations</h2>
+              <dl className="facts">
+                {items.map((l) => (
+                  <div key={l.id}>
+                    <dt>
+                      {l.campus} {l.building ? `· ${l.building}` : ""}
+                    </dt>
+                    <dd>{l.deskInstructions || "Standard desk"}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          ) : (
+            <Empty title="No locations configured" />
+          )
+        }
+      </Resource>
+    </>
+  );
+}
+
 export default function Admin() {
   const section = useLocation().pathname.split("/")[2] || "";
   return (
@@ -375,6 +520,8 @@ export default function Admin() {
       {() =>
         !section || section === "analytics" ? (
           <Stats analytics={!!section} />
+        ) : section === "locations" ? (
+          <LocationsAndPolicy />
         ) : sections[section] ? (
           <Records key={section} section={section} />
         ) : (

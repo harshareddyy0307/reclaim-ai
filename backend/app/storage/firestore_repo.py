@@ -1,8 +1,9 @@
-"""Google Cloud Firestore repository for production persistence."""
+"""Multi-tenant Google Cloud Firestore repository for production persistence."""
 
 from __future__ import annotations
 
-import json
+import uuid
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from google.cloud import firestore
@@ -13,7 +14,7 @@ from app.storage.base import ConflictError
 
 
 class FirestoreRepository:
-    """Firestore implementation of Repository with atomic transactions."""
+    """Firestore implementation of Repository with tenant isolation and atomic transactions."""
 
     def __init__(self, project_id: Optional[str] = None, prefix: str = "reclaim_") -> None:
         self._db = firestore.Client(project=project_id or None)
@@ -23,15 +24,99 @@ class FirestoreRepository:
         return self._db.collection(f"{self._prefix}{name}")
 
     def init_schema(self) -> None:
-        # Firestore is schemaless; indexes are declared in firestore.indexes.json if needed.
         return None
 
     def ping(self) -> bool:
         try:
-            list(self._col("users").limit(1).stream())
+            list(self._col("organizations").limit(1).stream())
             return True
         except Exception:
             return False
+
+    # --- Organizations & Locations ---
+
+    def ensure_organization(self, org: dict[str, Any]) -> dict[str, Any]:
+        ref = self._col("organizations").document(org["id"])
+        snap = ref.get()
+        if snap.exists:
+            return snap.to_dict() or org
+        payload = {
+            "id": org["id"],
+            "slug": org["slug"],
+            "name": org["name"],
+            "retention_days": int(org.get("retention_days", 90)),
+            "privacy_policy_version": org.get("privacy_policy_version", "2026-12"),
+            "created_at": org.get("created_at") or utc_iso(),
+        }
+        ref.set(payload)
+        return payload
+
+    def get_organization(self, org_id: str) -> Optional[dict[str, Any]]:
+        snap = self._col("organizations").document(org_id).get()
+        return snap.to_dict() if snap.exists else None
+
+    def get_organization_by_slug(self, slug: str) -> Optional[dict[str, Any]]:
+        docs = list(self._col("organizations").where("slug", "==", slug.strip().lower()).limit(1).stream())
+        return docs[0].to_dict() if docs else None
+
+    def list_organizations(self) -> list[dict[str, Any]]:
+        docs = [d.to_dict() for d in self._col("organizations").limit(100).stream() if d.exists]
+        docs.sort(key=lambda x: str(x.get("name", "")))
+        return docs
+
+    def update_organization(self, org_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        ref = self._col("organizations").document(org_id)
+        snap = ref.get()
+        if not snap.exists:
+            raise KeyError(org_id)
+        cur = snap.to_dict() or {}
+        merged = {
+            **cur,
+            "name": updates.get("name", cur.get("name")),
+            "retention_days": int(updates.get("retention_days", cur.get("retention_days", 90))),
+        }
+        ref.set(merged)
+        return merged
+
+    def create_location(self, loc: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "id": loc["id"],
+            "org_id": loc["org_id"],
+            "campus": loc["campus"],
+            "building": loc.get("building", ""),
+            "desk_instructions": loc.get("desk_instructions", ""),
+            "active": bool(loc.get("active", True)),
+            "created_at": loc.get("created_at") or utc_iso(),
+        }
+        self._col("locations").document(loc["id"]).set(payload)
+        return payload
+
+    def get_location(self, loc_id: str) -> Optional[dict[str, Any]]:
+        snap = self._col("locations").document(loc_id).get()
+        return snap.to_dict() if snap.exists else None
+
+    def list_locations(self, org_id: str, active_only: bool = True) -> list[dict[str, Any]]:
+        docs = [
+            d.to_dict()
+            for d in self._col("locations").where("org_id", "==", org_id).limit(200).stream()
+            if d.exists
+        ]
+        if active_only:
+            docs = [d for d in docs if d.get("active", True)]
+        docs.sort(key=lambda x: (not bool(x.get("active", True)), str(x.get("campus", "")), str(x.get("building", ""))))
+        return docs
+
+    def update_location(self, loc_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        ref = self._col("locations").document(loc_id)
+        snap = ref.get()
+        if not snap.exists:
+            raise KeyError(loc_id)
+        cur = snap.to_dict() or {}
+        merged = {**cur, **updates}
+        ref.set(merged)
+        return merged
+
+    # --- Users, Consent, Deletion & Sessions ---
 
     def get_user(self, user_id: str) -> Optional[dict[str, Any]]:
         snap = self._col("users").document(user_id).get()
@@ -47,18 +132,108 @@ class FirestoreRepository:
         existing = doc_ref.get()
         payload = {
             "id": user["id"],
+            "org_id": user.get("org_id", "org-default"),
             "name": user["name"],
             "email": user["email"].strip().lower(),
             "role": user["role"],
             "auth_provider": user.get("auth_provider", "firebase"),
+            "privacy_consent_version": user.get("privacy_consent_version"),
+            "privacy_consent_at": user.get("privacy_consent_at"),
             "created_at": user.get("created_at") or utc_iso(),
         }
         if user.get("password_hash") is not None:
             payload["password_hash"] = user["password_hash"]
         elif existing.exists:
-            payload["password_hash"] = existing.to_dict().get("password_hash")
+            ex = existing.to_dict() or {}
+            payload["password_hash"] = ex.get("password_hash")
+            payload["privacy_consent_version"] = payload["privacy_consent_version"] or ex.get("privacy_consent_version")
+            payload["privacy_consent_at"] = payload["privacy_consent_at"] or ex.get("privacy_consent_at")
         doc_ref.set(payload, merge=True)
         return doc_ref.get().to_dict() or payload
+
+    def update_user_consent(self, user_id: str, version: str, consented_at: str) -> dict[str, Any]:
+        ref = self._col("users").document(user_id)
+        ref.set({"privacy_consent_version": version, "privacy_consent_at": consented_at}, merge=True)
+        return ref.get().to_dict() or {}
+
+    def export_user_data(self, user_id: str, org_id: str) -> dict[str, Any]:
+        user = self.get_user(user_id)
+        reports, _ = self.list_reports(
+            scope="mine", org_id=org_id, user_id=user_id, page=1, page_size=500, include_archived=True, include_flagged=True
+        )
+        claims, _ = self.list_claims(org_id=org_id, user_id=user_id, page=1, page_size=500)
+        notes, _ = self.list_notifications(user_id=user_id, page=1, page_size=500)
+        return {
+            "exportedAt": utc_iso(),
+            "account": {
+                "id": user["id"],
+                "orgId": user.get("org_id", org_id),
+                "name": user["name"],
+                "email": user["email"],
+                "role": user["role"],
+                "privacyConsentVersion": user.get("privacy_consent_version"),
+                "privacyConsentAt": user.get("privacy_consent_at"),
+                "createdAt": user.get("created_at"),
+            }
+            if user
+            else None,
+            "settings": self.get_settings(user_id),
+            "reports": [
+                {
+                    "id": r["id"],
+                    "kind": r["kind"],
+                    "name": r["name"],
+                    "category": r["category"],
+                    "campus": r["campus"],
+                    "date": r["date"],
+                    "status": r["status"],
+                    "createdAt": r["created_at"],
+                }
+                for r in reports
+            ],
+            "claims": [
+                {"id": c["id"], "matchId": c["match_id"], "itemName": c["item_name"], "status": c["status"], "updatedAt": c["updated_at"]}
+                for c in claims
+            ],
+            "notifications": [
+                {"id": n["id"], "kind": n["kind"], "title": n["title"], "body": n["body"], "at": n["at"], "read": n["read"]}
+                for n in notes
+            ],
+        }
+
+    def delete_user_account_data(self, user_id: str, org_id: str, deleted_at: str) -> list[str]:
+        media_keys: list[str] = []
+        for doc in self._col("reports").where("user_id", "==", user_id).where("org_id", "==", org_id).stream():
+            d = doc.to_dict() or {}
+            if d.get("image_key"):
+                media_keys.append(d["image_key"])
+            if d.get("proof_key"):
+                media_keys.append(d["proof_key"])
+            doc.reference.delete()
+        for doc in self._col("claims").where("claimant_id", "==", user_id).where("org_id", "==", org_id).stream():
+            d = doc.to_dict() or {}
+            if d.get("proof_key"):
+                media_keys.append(d["proof_key"])
+            doc.reference.delete()
+        for doc in self._col("notifications").where("user_id", "==", user_id).stream():
+            doc.reference.delete()
+        for doc in self._col("sessions").where("user_id", "==", user_id).stream():
+            doc.reference.delete()
+        self._col("settings").document(user_id).delete()
+        self._col("users").document(user_id).delete()
+        self.append_audit_log(
+            {
+                "id": f"aud-{uuid.uuid4().hex[:12]}",
+                "org_id": org_id,
+                "actor_id": "privacy-workflow",
+                "action": "user_account_deleted",
+                "target_type": "user",
+                "target_id": "redacted",
+                "details": {"media_objects_queued": len(media_keys)},
+                "at": deleted_at,
+            }
+        )
+        return media_keys
 
     def create_session(self, session: dict[str, Any]) -> None:
         self._col("sessions").document(session["token_hash"]).set(session)
@@ -172,6 +347,7 @@ class FirestoreRepository:
         self,
         *,
         scope: str,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         kind: str = "",
         category: str = "",
@@ -180,8 +356,11 @@ class FirestoreRepository:
         page: int = 1,
         page_size: int = 12,
         include_archived: bool = False,
+        include_flagged: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         query = self._col("reports")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
         if scope == "mine" and user_id:
             query = query.where("user_id", "==", user_id)
         if kind:
@@ -194,12 +373,13 @@ class FirestoreRepository:
         items: list[dict[str, Any]] = []
         needle = q.strip().lower()
         for doc in docs:
-            if scope != "mine" and not include_archived and doc.get("status") == "archived":
-                continue
+            if scope != "mine":
+                if not include_archived and doc.get("status") == "archived":
+                    continue
+                if not include_flagged and (doc.get("is_flagged") or doc.get("moderation_status") == "removed"):
+                    continue
             if needle:
-                hay = " ".join(
-                    str(doc.get(k, "")) for k in ("name", "campus", "building", "location", "id")
-                ).lower()
+                hay = " ".join(str(doc.get(k, "")) for k in ("name", "campus", "building", "location", "id")).lower()
                 if needle not in hay:
                     continue
             items.append(doc)
@@ -211,19 +391,26 @@ class FirestoreRepository:
     def list_match_candidates(
         self,
         *,
+        org_id: str,
         target_kind: str,
         category: str,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         docs = [
             d.to_dict()
-            for d in self._col("reports").where("kind", "==", target_kind).limit(200).stream()
+            for d in self._col("reports")
+            .where("org_id", "==", org_id)
+            .where("kind", "==", target_kind)
+            .limit(200)
+            .stream()
             if d.exists
         ]
         filtered = [
             d
             for d in docs
             if d.get("status") in ("open", "matched")
+            and not d.get("is_flagged")
+            and d.get("moderation_status", "clear") != "removed"
             and (d.get("category") == category or d.get("category") == "Other" or category == "Other")
         ]
         filtered.sort(key=lambda x: x.get("created_at", ""), reverse=True)
@@ -231,6 +418,7 @@ class FirestoreRepository:
 
     def find_user_duplicate_reports(
         self,
+        org_id: str,
         user_id: str,
         kind: str,
         name_norm: str,
@@ -239,6 +427,7 @@ class FirestoreRepository:
         docs = [
             d.to_dict()
             for d in self._col("reports")
+            .where("org_id", "==", org_id)
             .where("user_id", "==", user_id)
             .where("kind", "==", kind)
             .limit(50)
@@ -248,9 +437,7 @@ class FirestoreRepository:
         return [
             d
             for d in docs
-            if d.get("name_norm") == name_norm
-            and d.get("date") == date
-            and d.get("status") != "archived"
+            if d.get("name_norm") == name_norm and d.get("date") == date and d.get("status") != "archived"
         ][:5]
 
     def upsert_match(self, match: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +493,7 @@ class FirestoreRepository:
     def list_matches(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         strength: str = "",
         category: str = "",
@@ -315,7 +503,10 @@ class FirestoreRepository:
         page: int = 1,
         page_size: int = 12,
     ) -> tuple[list[dict[str, Any]], int]:
-        docs = [d.to_dict() for d in self._col("matches").limit(500).stream() if d.exists]
+        query = self._col("matches")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
+        docs = [d.to_dict() for d in query.limit(500).stream() if d.exists]
         items: list[dict[str, Any]] = []
         needle = q.strip().lower()
         for d in docs:
@@ -404,7 +595,6 @@ class FirestoreRepository:
             if cur.get("status") not in ("submitted", "under_review"):
                 raise ConflictError(f"Claim cannot be approved from status '{cur.get('status')}'.")
 
-            # Check competing approved claims
             competing_docs = list(self._col("claims").where("found_id", "==", cur["found_id"]).stream())
             for cd in competing_docs:
                 cdata = cd.to_dict() or {}
@@ -474,6 +664,7 @@ class FirestoreRepository:
             else:
                 rec_payload = {
                     **recovery,
+                    "org_id": recovery.get("org_id", cur.get("org_id", "org-default")),
                     "claim_id": claim_id,
                     "handover_attempts": 0,
                     "handover_redeemed_at": None,
@@ -489,6 +680,7 @@ class FirestoreRepository:
     def list_claims(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         status: str = "",
         suspicious_only: bool = False,
@@ -497,6 +689,8 @@ class FirestoreRepository:
         page_size: int = 12,
     ) -> tuple[list[dict[str, Any]], int]:
         query = self._col("claims")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
         if user_id is not None:
             query = query.where("claimant_id", "==", user_id)
         if status:
@@ -650,6 +844,7 @@ class FirestoreRepository:
     def list_recoveries(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         status: str = "",
         dispute_only: bool = False,
@@ -657,7 +852,10 @@ class FirestoreRepository:
         page: int = 1,
         page_size: int = 12,
     ) -> tuple[list[dict[str, Any]], int]:
-        docs = [d.to_dict() for d in self._col("recoveries").limit(500).stream() if d.exists]
+        query = self._col("recoveries")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
+        docs = [d.to_dict() for d in query.limit(500).stream() if d.exists]
         items: list[dict[str, Any]] = []
         needle = q.strip().lower()
         for d in docs:
@@ -695,6 +893,7 @@ class FirestoreRepository:
     def list_executions(
         self,
         *,
+        org_id: Optional[str] = None,
         user_id: Optional[str] = None,
         agent: str = "",
         workflow_id: str = "",
@@ -704,6 +903,8 @@ class FirestoreRepository:
         page_size: int = 12,
     ) -> tuple[list[dict[str, Any]], int]:
         query = self._col("executions")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
         if user_id is not None:
             query = query.where("owner_user_id", "==", user_id)
         if agent:
@@ -724,8 +925,10 @@ class FirestoreRepository:
         start = max(0, (page - 1) * page_size)
         return items[start : start + page_size], total
 
-    def list_workflow_ids(self, user_id: Optional[str] = None) -> list[str]:
+    def list_workflow_ids(self, org_id: Optional[str] = None, user_id: Optional[str] = None) -> list[str]:
         query = self._col("executions")
+        if org_id is not None:
+            query = query.where("org_id", "==", org_id)
         if user_id is not None:
             query = query.where("owner_user_id", "==", user_id)
         docs = [d.to_dict() for d in query.limit(300).stream() if d.exists]
@@ -737,21 +940,32 @@ class FirestoreRepository:
                 seen.append(wf)
         return seen[:50]
 
-    def summarize_executions(self, user_id: Optional[str] = None, workflow_id: str = "") -> list[dict[str, Any]]:
-        items, _ = self.list_executions(user_id=user_id, workflow_id=workflow_id, page=1, page_size=500)
+    def summarize_executions(
+        self,
+        org_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        workflow_id: str = "",
+    ) -> list[dict[str, Any]]:
+        items, _ = self.list_executions(org_id=org_id, user_id=user_id, workflow_id=workflow_id, page=1, page_size=500)
         return items
 
     def append_audit_log(self, entry: dict[str, Any]) -> None:
         self._col("audit_logs").document(entry["id"]).set(entry)
 
-    def get_user_dashboard_counts(self, user_id: str) -> dict[str, int]:
-        reports = [d.to_dict() for d in self._col("reports").where("user_id", "==", user_id).stream() if d.exists]
-        active_reports = sum(1 for r in reports if r.get("status") in ("open", "matched", "recovery_pending"))
-        matches, _ = self.list_matches(user_id=user_id, page=1, page_size=500)
+    def get_user_dashboard_counts(self, org_id: str, user_id: str) -> dict[str, int]:
+        reports = [
+            d.to_dict()
+            for d in self._col("reports").where("org_id", "==", org_id).where("user_id", "==", user_id).stream()
+            if d.exists
+        ]
+        active_reports = sum(
+            1 for r in reports if r.get("status") in ("open", "matched", "recovery_pending", "under_moderation")
+        )
+        matches, _ = self.list_matches(org_id=org_id, user_id=user_id, page=1, page_size=500)
         potential_matches = sum(1 for m in matches if m.get("status") != "closed")
-        claims, _ = self.list_claims(user_id=user_id, page=1, page_size=500)
+        claims, _ = self.list_claims(org_id=org_id, user_id=user_id, page=1, page_size=500)
         pending_verification = sum(1 for c in claims if c.get("status") in ("pending", "submitted", "under_review"))
-        recoveries, _ = self.list_recoveries(user_id=user_id, page=1, page_size=500)
+        recoveries, _ = self.list_recoveries(org_id=org_id, user_id=user_id, page=1, page_size=500)
         recovered_items = sum(1 for r in recoveries if r.get("collection_status") == "Item returned")
         return {
             "activeReports": active_reports,
@@ -760,10 +974,12 @@ class FirestoreRepository:
             "recoveredItems": recovered_items,
         }
 
-    def get_admin_statistics(self) -> dict[str, Any]:
-        reports = [d.to_dict() for d in self._col("reports").limit(1000).stream() if d.exists]
-        claims = [d.to_dict() for d in self._col("claims").limit(1000).stream() if d.exists]
-        recoveries = [d.to_dict() for d in self._col("recoveries").limit(1000).stream() if d.exists]
+    def get_admin_statistics(self, org_id: str) -> dict[str, Any]:
+        reports = [d.to_dict() for d in self._col("reports").where("org_id", "==", org_id).limit(1000).stream() if d.exists]
+        claims = [d.to_dict() for d in self._col("claims").where("org_id", "==", org_id).limit(1000).stream() if d.exists]
+        recoveries = [
+            d.to_dict() for d in self._col("recoveries").where("org_id", "==", org_id).limit(1000).stream() if d.exists
+        ]
         counts: dict[str, int] = {}
         for r in reports:
             cat = r.get("category", "Other")
@@ -777,16 +993,59 @@ class FirestoreRepository:
             "byCategory": by_cat,
         }
 
+    def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:
+        now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+        cutoff_iso = utc_iso(now_dt - timedelta(days=retention_days))
+        media_keys: list[str] = []
+        purged_sessions = 0
+        for doc in self._col("sessions").where("expires_at", "<", now_iso).limit(500).stream():
+            doc.reference.delete()
+            purged_sessions += 1
+        archived_reports = 0
+        for doc in self._col("reports").where("org_id", "==", org_id).limit(500).stream():
+            d = doc.to_dict() or {}
+            if d.get("status") in ("open", "matched", "under_moderation") and d.get("created_at", "") < cutoff_iso:
+                doc.reference.set({"status": "archived", "updated_at": now_iso}, merge=True)
+                archived_reports += 1
+            elif d.get("status") in ("archived", "returned") and d.get("updated_at", "") < cutoff_iso and d.get("proof_key"):
+                media_keys.append(d["proof_key"])
+                doc.reference.set({"proof_key": None, "private_features": "", "private_marks": ""}, merge=True)
+        for doc in self._col("recoveries").where("org_id", "==", org_id).where("collection_status", "==", "Handover ready").limit(500).stream():
+            d = doc.to_dict() or {}
+            if d.get("handover_expires_at") and d["handover_expires_at"] < now_iso:
+                doc.reference.set({"handover_code_enc": None, "collection_status": "Handover expired"}, merge=True)
+        return (
+            {
+                "purgedSessions": purged_sessions,
+                "archivedReports": archived_reports,
+                "scrubbedMedia": len(media_keys),
+                "purgedNotifications": 0,
+                "purgedAiCache": 0,
+            },
+            media_keys,
+        )
+
 
 def create_repository(settings: Settings):
-    """Instantiate configured persistence repository."""
+    """Instantiate configured persistence repository and ensure default organization exists."""
     if settings.storage_backend == "firestore":
-        return FirestoreRepository(
+        repo = FirestoreRepository(
             project_id=settings.firestore_project_id or None,
             prefix=settings.firestore_collection_prefix,
         )
-    from app.storage.sqlite_repo import SQLiteRepository
+    else:
+        from app.storage.sqlite_repo import SQLiteRepository
 
-    repo = SQLiteRepository(settings.sqlite_path)
+        repo = SQLiteRepository(settings.sqlite_path)
     repo.init_schema()
+    repo.ensure_organization(
+        {
+            "id": settings.default_org_id,
+            "slug": "default",
+            "name": settings.default_org_name,
+            "retention_days": settings.default_retention_days,
+            "privacy_policy_version": settings.privacy_policy_version,
+            "created_at": utc_iso(),
+        }
+    )
     return repo

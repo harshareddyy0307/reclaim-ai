@@ -65,6 +65,7 @@ const adminNav = [
   ["Disputes", "/admin/disputes", Scale],
   ["Agent logs", "/admin/executions", ClipboardList],
   ["Analytics", "/admin/analytics", ChartColumn],
+  ["Locations & policy", "/admin/locations", ShieldCheck],
 ] as const;
 function Frame({
   user,

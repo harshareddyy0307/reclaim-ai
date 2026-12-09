@@ -26,8 +26,8 @@ def get_agent_summary(
     repo: Repository = Depends(get_repo),
 ) -> AgentSummaryOut:
     uid_scope = None if user.role == "admin" else user.id
-    workflow_ids = repo.list_workflow_ids(user_id=uid_scope)
-    rows = repo.summarize_executions(user_id=uid_scope, workflow_id=workflowId)
+    workflow_ids = repo.list_workflow_ids(org_id=user.orgId, user_id=uid_scope)
+    rows = repo.summarize_executions(org_id=user.orgId, user_id=uid_scope, workflow_id=workflowId)
 
     agents_out: list[AgentSummaryItem] = []
     for name in AGENT_NAMES:
@@ -48,7 +48,7 @@ def get_agent_summary(
     progress = None
     if workflowId:
         wf = repo.get_workflow(workflowId)
-        if wf and (user.role == "admin" or wf["owner_user_id"] == user.id):
+        if wf and wf.get("org_id", user.orgId) == user.orgId and (user.role == "admin" or wf["owner_user_id"] == user.id):
             progress = int(wf["progress"])
         elif rows:
             progress = int(round(sum(r["progress"] for r in rows) / len(rows)))
@@ -71,6 +71,7 @@ def list_executions(
     uid_scope = None if user.role == "admin" else user.id
     page_size = 12
     rows, total = repo.list_executions(
+        org_id=user.orgId,
         user_id=uid_scope,
         agent=agent,
         workflow_id=workflowId,

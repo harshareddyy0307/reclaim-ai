@@ -34,8 +34,12 @@ class MatchingDetectiveAgent:
 
     def run(self, payload: MatchingInput) -> MatchingOutput:
         src = payload.report
+        if src.get("is_flagged") or src.get("moderation_status") == "removed":
+            return MatchingOutput(candidates_scanned=0, matches_created=[])
         target_kind = "found" if src["kind"] == "lost" else "lost"
+        org_id = src.get("org_id", "org-default")
         candidates = self.repo.list_match_candidates(
+            org_id=org_id,
             target_kind=target_kind,
             category=src["category"],
             limit=self.settings.match_candidate_limit,
@@ -58,6 +62,7 @@ class MatchingDetectiveAgent:
 
             match_record = {
                 "id": f"match-{uuid.uuid4().hex[:12]}",
+                "org_id": org_id,
                 "lost_id": lost_rep["id"],
                 "found_id": found_rep["id"],
                 "lost_user_id": lost_rep["user_id"],

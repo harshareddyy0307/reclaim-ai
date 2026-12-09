@@ -81,10 +81,54 @@ def _issue_session_cookie(
     )
 
 
+def _user_out(user: dict, repo: Repository, settings: Settings) -> UserOut:
+    org_id = user.get("org_id", settings.default_org_id)
+    org = repo.get_organization(org_id)
+    return UserOut(
+        id=user["id"],
+        name=user["name"],
+        email=user["email"],
+        role="admin" if user["role"] == "admin" else "user",
+        orgId=org_id,
+        orgName=org["name"] if org else settings.default_org_name,
+        privacyConsentVersion=user.get("privacy_consent_version"),
+        privacyConsentAt=user.get("privacy_consent_at"),
+    )
+
+
 def _seed_local_dev_users(repo: Repository, settings: Settings) -> None:
-    """Seed local test/dev member & admin accounts only when explicitly allowed."""
+    """Seed local test/dev organizations, locations, and member/admin accounts when allowed."""
     if not settings.allow_local_dev_accounts or settings.environment == "production":
         return
+    repo.ensure_organization(
+        {
+            "id": settings.default_org_id,
+            "slug": "default",
+            "name": settings.default_org_name,
+            "retention_days": settings.default_retention_days,
+            "privacy_policy_version": settings.privacy_policy_version,
+            "created_at": utc_iso(),
+        }
+    )
+    if not repo.list_locations(settings.default_org_id, active_only=False):
+        for idx, (campus, building, desk) in enumerate(
+            [
+                ("North campus", "Library", "Main desk, ground floor"),
+                ("Main campus", "Student Union", "Security & Lost Property desk"),
+                ("South campus", "Science Hall", "Reception desk"),
+            ]
+        ):
+            repo.create_location(
+                {
+                    "id": f"loc-default-{idx + 1}",
+                    "org_id": settings.default_org_id,
+                    "campus": campus,
+                    "building": building,
+                    "desk_instructions": desk,
+                    "active": True,
+                    "created_at": utc_iso(),
+                }
+            )
     defaults = [
         (
             "user-avery",
@@ -113,11 +157,14 @@ def _seed_local_dev_users(repo: Repository, settings: Settings) -> None:
             repo.upsert_user(
                 {
                     "id": uid,
+                    "org_id": settings.default_org_id,
                     "name": name,
                     "email": email,
                     "role": role,
                     "password_hash": hash_password(pw),
                     "auth_provider": "local",
+                    "privacy_consent_version": settings.privacy_policy_version,
+                    "privacy_consent_at": utc_iso(),
                     "created_at": utc_iso(),
                 }
             )
@@ -303,7 +350,7 @@ def login_form_submit(
 @router.post(
     "/local",
     response_model=UserOut,
-    dependencies=[Depends(enforce_csrf), Depends(enforce_rate_limit("auth_local", 20))],
+    dependencies=[Depends(enforce_csrf), Depends(enforce_rate_limit("auth_local", use_auth_limit=True))],
 )
 def local_login_json(
     payload: LocalLoginRequest,
@@ -327,7 +374,7 @@ def local_login_json(
         )
 
     _issue_session_cookie(response, user, repo, settings)
-    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+    return _user_out(user, repo, settings)
 
 
 @router.post(
@@ -340,6 +387,8 @@ def register_local_user(
     name: str = Form(...),
     email: str = Form(...),
     password: str = Form(...),
+    orgId: str = Form(default=""),
+    privacyConsent: str = Form(default="true"),
     response: Response = None,  # type: ignore[assignment]
     settings: Settings = Depends(get_app_settings),
     repo: Repository = Depends(get_repo),
@@ -354,28 +403,43 @@ def register_local_user(
     clean_email = email.strip().lower()
     if len(clean_name) < 2 or "@" not in clean_email or len(password) < 8:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"code": "validation_failed", "message": "Provide valid name, email, and 8+ character password."},
+        )
+    if privacyConsent.lower() not in ("true", "1", "yes", "on"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "consent_required", "message": "Accept the privacy policy to register."},
         )
     if repo.get_user_by_email(clean_email):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "email_exists", "message": "An account with this email already exists."},
         )
+    target_org_id = orgId.strip() or settings.default_org_id
+    if not repo.get_organization(target_org_id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "invalid_org", "message": "Selected organization does not exist."},
+        )
     role = "admin" if clean_email in settings.admin_email_set else "user"
+    now = utc_iso()
     user = repo.upsert_user(
         {
             "id": f"user-{uuid.uuid4().hex[:12]}",
+            "org_id": target_org_id,
             "name": clean_name,
             "email": clean_email,
             "role": role,
             "password_hash": hash_password(password),
             "auth_provider": "local",
-            "created_at": utc_iso(),
+            "privacy_consent_version": settings.privacy_policy_version,
+            "privacy_consent_at": now,
+            "created_at": now,
         }
     )
     _issue_session_cookie(response, user, repo, settings)
-    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+    return _user_out(user, repo, settings)
 
 
 @router.post(
@@ -407,14 +471,18 @@ def firebase_session_exchange(
         )
     display_name = sanitize_text(str(decoded.get("name") or email.split("@")[0]), 100) or "Member"
 
-    # Server-enforced role resolution (Firebase custom claim or configured ADMIN_EMAILS)
+    # Server-enforced role & organization resolution
     existing = repo.get_user(uid)
     is_admin = bool(decoded.get("admin") is True or decoded.get("role") == "admin" or email in settings.admin_email_set)
     role = "admin" if is_admin or (existing and existing.get("role") == "admin") else "user"
+    org_id = str(decoded.get("org_id") or (existing.get("org_id") if existing else "") or settings.default_org_id)
+    if not repo.get_organization(org_id):
+        org_id = settings.default_org_id
 
     user = repo.upsert_user(
         {
             "id": uid,
+            "org_id": org_id,
             "name": display_name,
             "email": email,
             "role": role,
@@ -424,7 +492,7 @@ def firebase_session_exchange(
     )
     _issue_session_cookie(response, user, repo, settings)
     return {
-        "user": UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"]).model_dump(),
+        "user": _user_out(user, repo, settings).model_dump(),
         "redirectTo": validate_return_to(payload.returnTo, "/admin" if role == "admin" else "/app"),
     }
 

@@ -23,6 +23,7 @@ from app.agents.verification import (
 from app.agents.vision import VisionInput, VisionIntelligenceAgent
 from app.config import Settings
 from app.models.schemas import RECOVERY_STEPS
+from app.observability import OperationalMetrics
 from app.security import redact_sensitive, utc_iso
 from app.services.gemini_client import GeminiService
 from app.storage.base import Repository
@@ -30,13 +31,20 @@ from app.storage.media import MediaStorage, ProcessedImage
 
 
 class WorkflowOrchestrator:
-    """Coordinates the six cooperating agents with persisted execution history and audit logs."""
+    """Coordinates the six cooperating agents with tenant isolation, moderation holds, and audit logs."""
 
-    def __init__(self, repo: Repository, media: MediaStorage, settings: Settings) -> None:
+    def __init__(
+        self,
+        repo: Repository,
+        media: MediaStorage,
+        settings: Settings,
+        metrics: Optional[OperationalMetrics] = None,
+    ) -> None:
         self.repo = repo
         self.media = media
         self.settings = settings
-        self.gemini = GeminiService(settings, repo)
+        self.metrics = metrics
+        self.gemini = GeminiService(settings, repo, metrics=metrics)
         self.intake_agent = IntakeAgent(repo)
         self.vision_agent = VisionIntelligenceAgent(self.gemini)
         self.matching_agent = MatchingDetectiveAgent(repo, settings)
@@ -44,11 +52,19 @@ class WorkflowOrchestrator:
         self.notification_agent = NotificationAgent(repo)
         self.recovery_agent = RecoveryCoordinationAgent(repo, settings)
 
-    def _start_exec(self, workflow_id: str, owner_user_id: str, agent: str, task: str) -> tuple[str, float]:
+    def _start_exec(
+        self,
+        workflow_id: str,
+        org_id: str,
+        owner_user_id: str,
+        agent: str,
+        task: str,
+    ) -> tuple[str, float]:
         exec_id = f"exec-{uuid.uuid4().hex[:12]}"
         self.repo.create_execution(
             {
                 "id": exec_id,
+                "org_id": org_id,
                 "workflow_id": workflow_id,
                 "owner_user_id": owner_user_id,
                 "agent": agent,
@@ -89,6 +105,7 @@ class WorkflowOrchestrator:
     def _upsert_workflow(
         self,
         workflow_id: str,
+        org_id: str,
         owner_user_id: str,
         kind: str,
         status: str,
@@ -101,6 +118,7 @@ class WorkflowOrchestrator:
         self.repo.upsert_workflow(
             {
                 "id": workflow_id,
+                "org_id": org_id,
                 "owner_user_id": owner_user_id,
                 "kind": kind,
                 "status": status,
@@ -115,6 +133,7 @@ class WorkflowOrchestrator:
     async def run_image_analysis(
         self,
         *,
+        org_id: str,
         user_id: str,
         processed: ProcessedImage,
     ) -> dict[str, Any]:
@@ -122,10 +141,11 @@ class WorkflowOrchestrator:
         workflow_id = f"wf-vision-{analysis_id}"
         now = utc_iso()
 
-        self._upsert_workflow(workflow_id, user_id, "image_analysis", "running", "Vision analysis", 25)
+        self._upsert_workflow(workflow_id, org_id, user_id, "image_analysis", "running", "Vision analysis", 25)
         self.repo.create_analysis(
             {
                 "id": analysis_id,
+                "org_id": org_id,
                 "user_id": user_id,
                 "status": "processing",
                 "image_hash": processed.content_hash,
@@ -142,6 +162,7 @@ class WorkflowOrchestrator:
 
         exec_id, t0 = self._start_exec(
             workflow_id,
+            org_id,
             user_id,
             self.vision_agent.name,
             "Analyze uploaded item image via Gemini multimodal AI",
@@ -155,6 +176,7 @@ class WorkflowOrchestrator:
                 color_histogram=processed.color_histogram,
                 width=processed.width,
                 height=processed.height,
+                user_id=user_id,
                 run_gemini=True,
             )
         )
@@ -170,6 +192,7 @@ class WorkflowOrchestrator:
             )
             self._upsert_workflow(
                 workflow_id,
+                org_id,
                 user_id,
                 "image_analysis",
                 "failed",
@@ -202,7 +225,7 @@ class WorkflowOrchestrator:
             progress=100,
             metadata={"cached": vision_out.cached},
         )
-        self._upsert_workflow(workflow_id, user_id, "image_analysis", "succeeded", "Completed", 100)
+        self._upsert_workflow(workflow_id, org_id, user_id, "image_analysis", "succeeded", "Completed", 100)
         return self.repo.update_analysis(
             analysis_id,
             {
@@ -213,126 +236,23 @@ class WorkflowOrchestrator:
             },
         )
 
-    async def run_report_submission(
+    def _run_matching_and_notifications(
         self,
         *,
-        user_id: str,
-        intake_input: IntakeInput,
-        processed_image: Optional[ProcessedImage] = None,
-        processed_proof: Optional[ProcessedImage] = None,
-    ) -> tuple[IntakeOutput, Optional[dict[str, Any]]]:
-        report_id = f"rep-{uuid.uuid4().hex[:12]}"
-        workflow_id = f"wf-case-{report_id}"
-        self._upsert_workflow(workflow_id, user_id, "report_intake", "running", "Intake validation", 15)
-
-        # 1. Intake Agent
-        exec_in, t_in = self._start_exec(
-            workflow_id,
-            user_id,
-            self.intake_agent.name,
-            f"Validate and normalize {intake_input.kind} report",
-        )
-        intake_out = self.intake_agent.run(intake_input)
-        if not intake_out.valid:
-            self._finish_exec(
-                exec_in,
-                t_in,
-                status="failed",
-                progress=100,
-                metadata={"errors": intake_out.errors},
-            )
-            self._upsert_workflow(
-                workflow_id, user_id, "report_intake", "failed", "Intake failed", 100, "; ".join(intake_out.errors)
-            )
-            return intake_out, None
-
-        self._finish_exec(
-            exec_in,
-            t_in,
-            status="succeeded",
-            task=f"Structured {intake_out.normalized['kind']} report: {intake_out.normalized['name']}",
-            metadata={"duplicate_of": intake_out.duplicate_of_id},
-        )
-
-        # 2. Private Blob Storage + Vision Intelligence Agent
-        image_key: Optional[str] = None
-        image_hash: Optional[str] = None
-        proof_key: Optional[str] = None
-        visual_features: Optional[dict[str, Any]] = None
-        ai_attributes: Optional[dict[str, Any]] = None
-
-        if processed_image is not None:
-            image_key = f"reports/{report_id}/photo{processed_image.extension}"
-            image_hash = processed_image.content_hash
-            self.media.put_object(image_key, processed_image.content, processed_image.mime_type)
-
-            self._upsert_workflow(workflow_id, user_id, "report_intake", "running", "Vision intelligence", 40)
-            exec_vis, t_vis = self._start_exec(
-                workflow_id,
-                user_id,
-                self.vision_agent.name,
-                f"Extract visual signature for {intake_out.normalized['name']}",
-            )
-            # Run Gemini if API key configured (or cache hit), always compute perceptual/color features
-            vision_out = await self.vision_agent.run(
-                VisionInput(
-                    image_bytes=processed_image.content,
-                    mime_type=processed_image.mime_type,
-                    image_hash=processed_image.content_hash,
-                    dhash=processed_image.dhash,
-                    color_histogram=processed_image.color_histogram,
-                    width=processed_image.width,
-                    height=processed_image.height,
-                    run_gemini=bool(self.settings.gemini_api_key),
-                )
-            )
-            visual_features = vision_out.visual_features
-            ai_attributes = vision_out.ai_attributes
-            self._finish_exec(
-                exec_vis,
-                t_vis,
-                status="succeeded" if vision_out.ok else "failed",
-                retry_status=vision_out.retry_status,
-                progress=100,
-                metadata={"cached": vision_out.cached, "has_ai_attrs": bool(ai_attributes)},
-            )
-
-        if processed_proof is not None:
-            proof_key = f"proofs/reports/{report_id}{processed_proof.extension}"
-            self.media.put_object(proof_key, processed_proof.content, processed_proof.mime_type)
-
-        now = utc_iso()
-        timeline = [{"label": RECOVERY_STEPS[0], "at": now}]
-        if intake_out.duplicate_of_id:
-            timeline.append({"label": "Duplicate check flagged for reviewer awareness", "at": now})
-
-        report_record = {
-            "id": report_id,
-            "user_id": user_id,
-            **intake_out.normalized,
-            "name_norm": intake_out.name_norm,
-            "image_key": image_key,
-            "image_hash": image_hash,
-            "proof_key": proof_key,
-            "visual_features": visual_features,
-            "ai_attributes": ai_attributes,
-            "status": "open",
-            "duplicate_of_id": intake_out.duplicate_of_id,
-            "created_at": now,
-            "updated_at": now,
-            "timeline": timeline,
-        }
-        saved_report = self.repo.create_report(report_record)
-
-        # 3. Matching Detective Agent
-        self._upsert_workflow(workflow_id, user_id, "report_intake", "running", "Candidate matching", 65)
+        workflow_id: str,
+        org_id: str,
+        actor_user_id: str,
+        report: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._upsert_workflow(workflow_id, org_id, actor_user_id, "report_intake", "running", "Candidate matching", 65)
         exec_match, t_match = self._start_exec(
             workflow_id,
-            user_id,
+            org_id,
+            actor_user_id,
             self.matching_agent.name,
-            f"Compare {saved_report['name']} against active {('found' if saved_report['kind'] == 'lost' else 'lost')} reports",
+            f"Compare {report['name']} against active {('found' if report['kind'] == 'lost' else 'lost')} reports",
         )
-        match_out = self.matching_agent.run(MatchingInput(report=saved_report))
+        match_out = self.matching_agent.run(MatchingInput(report=report))
         self._finish_exec(
             exec_match,
             t_match,
@@ -342,19 +262,19 @@ class WorkflowOrchestrator:
             metadata={"matches": [m["id"] for m in match_out.matches_created]},
         )
 
-        # 4. Recovery init + Notification Agent for each match
         if match_out.matches_created:
-            tl = list(saved_report["timeline"])
+            tl = list(report["timeline"])
             tl.append({"label": RECOVERY_STEPS[1], "at": utc_iso()})
-            saved_report = self.repo.update_report(
-                saved_report["id"],
+            report = self.repo.update_report(
+                report["id"],
                 {"status": "matched", "timeline": tl, "updated_at": utc_iso()},
             )
 
-            self._upsert_workflow(workflow_id, user_id, "report_intake", "running", "Notifications", 85)
+            self._upsert_workflow(workflow_id, org_id, actor_user_id, "report_intake", "running", "Notifications", 85)
             exec_notif, t_notif = self._start_exec(
                 workflow_id,
-                user_id,
+                org_id,
+                actor_user_id,
                 self.notification_agent.name,
                 f"Dispatch match alerts for {len(match_out.matches_created)} match(es)",
             )
@@ -365,12 +285,8 @@ class WorkflowOrchestrator:
                 if not lost_rep or not found_rep:
                     continue
 
-                # Ensure recovery tracker exists for this match
-                self.recovery_agent.ensure_for_match(
-                    RecoveryInitInput(match=m, lost_report=lost_rep)
-                )
-                # Update counterpart report status/timeline too
-                counterpart = found_rep if saved_report["id"] == lost_rep["id"] else lost_rep
+                self.recovery_agent.ensure_for_match(RecoveryInitInput(match=m, lost_report=lost_rep))
+                counterpart = found_rep if report["id"] == lost_rep["id"] else lost_rep
                 if counterpart["status"] == "open":
                     ctl = list(counterpart["timeline"])
                     ctl.append({"label": RECOVERY_STEPS[1], "at": utc_iso()})
@@ -381,6 +297,7 @@ class WorkflowOrchestrator:
 
                 res_lost = self.notification_agent.run(
                     NotificationInput(
+                        org_id=org_id,
                         user_id=lost_rep["user_id"],
                         kind="match",
                         title=f"Possible match for {lost_rep['name']}",
@@ -394,6 +311,7 @@ class WorkflowOrchestrator:
                 if found_rep["user_id"] != lost_rep["user_id"]:
                     res_found = self.notification_agent.run(
                         NotificationInput(
+                            org_id=org_id,
                             user_id=found_rep["user_id"],
                             kind="match",
                             title=f"Potential owner match for {found_rep['name']}",
@@ -411,9 +329,229 @@ class WorkflowOrchestrator:
                 status="succeeded",
                 task=f"Delivered {sent_count} match notification(s)",
             )
+        return report
 
-        self._upsert_workflow(workflow_id, user_id, "report_intake", "succeeded", "Workflow complete", 100)
+    async def run_report_submission(
+        self,
+        *,
+        org_id: str,
+        user_id: str,
+        intake_input: IntakeInput,
+        processed_image: Optional[ProcessedImage] = None,
+        processed_proof: Optional[ProcessedImage] = None,
+    ) -> tuple[IntakeOutput, Optional[dict[str, Any]]]:
+        report_id = f"rep-{uuid.uuid4().hex[:12]}"
+        workflow_id = f"wf-case-{report_id}"
+        self._upsert_workflow(workflow_id, org_id, user_id, "report_intake", "running", "Intake validation", 15)
+
+        exec_in, t_in = self._start_exec(
+            workflow_id,
+            org_id,
+            user_id,
+            self.intake_agent.name,
+            f"Validate and normalize {intake_input.kind} report",
+        )
+        intake_out = self.intake_agent.run(intake_input)
+        if not intake_out.valid:
+            self._finish_exec(
+                exec_in,
+                t_in,
+                status="failed",
+                progress=100,
+                metadata={"errors": intake_out.errors},
+            )
+            self._upsert_workflow(
+                workflow_id, org_id, user_id, "report_intake", "failed", "Intake failed", 100, "; ".join(intake_out.errors)
+            )
+            return intake_out, None
+
+        self._finish_exec(
+            exec_in,
+            t_in,
+            status="succeeded",
+            task=f"Structured {intake_out.normalized['kind']} report: {intake_out.normalized['name']}",
+            metadata={"duplicate_of": intake_out.duplicate_of_id, "flagged": intake_out.is_flagged},
+        )
+
+        image_key: Optional[str] = None
+        image_hash: Optional[str] = None
+        proof_key: Optional[str] = None
+        visual_features: Optional[dict[str, Any]] = None
+        ai_attributes: Optional[dict[str, Any]] = None
+
+        if processed_image is not None:
+            image_key = f"reports/{org_id}/{report_id}/photo{processed_image.extension}"
+            image_hash = processed_image.content_hash
+            self.media.put_object(image_key, processed_image.content, processed_image.mime_type)
+
+            self._upsert_workflow(workflow_id, org_id, user_id, "report_intake", "running", "Vision intelligence", 40)
+            exec_vis, t_vis = self._start_exec(
+                workflow_id,
+                org_id,
+                user_id,
+                self.vision_agent.name,
+                f"Extract visual signature for {intake_out.normalized['name']}",
+            )
+            vision_out = await self.vision_agent.run(
+                VisionInput(
+                    image_bytes=processed_image.content,
+                    mime_type=processed_image.mime_type,
+                    image_hash=processed_image.content_hash,
+                    dhash=processed_image.dhash,
+                    color_histogram=processed_image.color_histogram,
+                    width=processed_image.width,
+                    height=processed_image.height,
+                    user_id=user_id,
+                    run_gemini=bool(self.settings.gemini_api_key),
+                )
+            )
+            visual_features = vision_out.visual_features
+            ai_attributes = vision_out.ai_attributes
+            self._finish_exec(
+                exec_vis,
+                t_vis,
+                status="succeeded" if vision_out.ok else "failed",
+                retry_status=vision_out.retry_status,
+                progress=100,
+                metadata={"cached": vision_out.cached, "has_ai_attrs": bool(ai_attributes)},
+            )
+
+        if processed_proof is not None:
+            proof_key = f"proofs/{org_id}/reports/{report_id}{processed_proof.extension}"
+            self.media.put_object(proof_key, processed_proof.content, processed_proof.mime_type)
+
+        now = utc_iso()
+        timeline = [{"label": RECOVERY_STEPS[0], "at": now}]
+        if intake_out.duplicate_of_id:
+            timeline.append({"label": "Duplicate check flagged for reviewer awareness", "at": now})
+        if intake_out.is_flagged:
+            timeline.append({"label": "Held for human moderation review", "at": now})
+            if self.metrics:
+                self.metrics.record_fraud_flag()
+
+        report_record = {
+            "id": report_id,
+            "user_id": user_id,
+            **intake_out.normalized,
+            "name_norm": intake_out.name_norm,
+            "image_key": image_key,
+            "image_hash": image_hash,
+            "proof_key": proof_key,
+            "visual_features": visual_features,
+            "ai_attributes": ai_attributes,
+            "status": "under_moderation" if intake_out.is_flagged else "open",
+            "duplicate_of_id": intake_out.duplicate_of_id,
+            "fraud_score": intake_out.fraud_score,
+            "is_flagged": intake_out.is_flagged,
+            "flag_reason": intake_out.flag_reason,
+            "moderation_status": "flagged" if intake_out.is_flagged else "clear",
+            "created_at": now,
+            "updated_at": now,
+            "timeline": timeline,
+        }
+        saved_report = self.repo.create_report(report_record)
+
+        if intake_out.is_flagged:
+            self.notification_agent.run(
+                NotificationInput(
+                    org_id=org_id,
+                    user_id=user_id,
+                    kind="verification",
+                    title=f"Report queued for moderation · {saved_report['name']}",
+                    body="Your report triggered automated safety checks and is pending moderator review before matching.",
+                    report_id=saved_report["id"],
+                    dedupe_key=f"mod-hold:{saved_report['id']}",
+                    respect_preferences=False,
+                )
+            )
+            self._upsert_workflow(
+                workflow_id, org_id, user_id, "report_intake", "succeeded", "Awaiting moderation", 60
+            )
+            return intake_out, saved_report
+
+        saved_report = self._run_matching_and_notifications(
+            workflow_id=workflow_id,
+            org_id=org_id,
+            actor_user_id=user_id,
+            report=saved_report,
+        )
+        self._upsert_workflow(workflow_id, org_id, user_id, "report_intake", "succeeded", "Workflow complete", 100)
         return intake_out, saved_report
+
+    def moderate_report(
+        self,
+        *,
+        report: dict[str, Any],
+        action: str,
+        expected_updated_at: str,
+        moderator_id: str,
+    ) -> dict[str, Any]:
+        """Human moderator approves a flagged report (resuming matching) or removes it."""
+        now = utc_iso()
+        org_id = report.get("org_id", "org-default")
+        if action == "approve_report":
+            tl = list(report["timeline"])
+            tl.append({"label": f"Moderation approved by {moderator_id}", "at": now})
+            updated = self.repo.update_report(
+                report["id"],
+                {
+                    "status": "open",
+                    "is_flagged": False,
+                    "moderation_status": "approved",
+                    "timeline": tl,
+                    "updated_at": now,
+                },
+                expected_updated_at=expected_updated_at,
+            )
+            updated = self._run_matching_and_notifications(
+                workflow_id=f"wf-case-{report['id']}",
+                org_id=org_id,
+                actor_user_id=report["user_id"],
+                report=updated,
+            )
+            self.repo.append_audit_log(
+                {
+                    "id": f"aud-{uuid.uuid4().hex[:12]}",
+                    "org_id": org_id,
+                    "actor_id": moderator_id,
+                    "action": "report_moderation_approved",
+                    "target_type": "report",
+                    "target_id": report["id"],
+                    "details": {},
+                    "at": now,
+                }
+            )
+            return updated
+
+        if action in ("remove_report", "archive"):
+            tl = list(report["timeline"])
+            label = f"Removed by moderator {moderator_id}" if action == "remove_report" else f"Archived by administrator {moderator_id}"
+            tl.append({"label": label, "at": now})
+            updated = self.repo.update_report(
+                report["id"],
+                {
+                    "status": "archived",
+                    "is_flagged": False,
+                    "moderation_status": "removed" if action == "remove_report" else report.get("moderation_status", "clear"),
+                    "timeline": tl,
+                    "updated_at": now,
+                },
+                expected_updated_at=expected_updated_at,
+            )
+            self.repo.append_audit_log(
+                {
+                    "id": f"aud-{uuid.uuid4().hex[:12]}",
+                    "org_id": org_id,
+                    "actor_id": moderator_id,
+                    "action": f"report_{action}",
+                    "target_type": "report",
+                    "target_id": report["id"],
+                    "details": {},
+                    "at": now,
+                }
+            )
+            return updated
+        raise ValueError(f"Unsupported report moderation action: {action}")
 
     async def start_claim(self, *, match: dict[str, Any], claimant_id: str) -> dict[str, Any]:
         lost = self.repo.get_report(match["lost_id"])
@@ -421,10 +559,12 @@ class WorkflowOrchestrator:
         if not lost or not found:
             raise KeyError("Linked reports not found")
 
+        org_id = match.get("org_id", lost.get("org_id", "org-default"))
         workflow_id = f"wf-claim-{match['id']}"
-        self._upsert_workflow(workflow_id, claimant_id, "verification", "running", "Prepare questions", 30)
+        self._upsert_workflow(workflow_id, org_id, claimant_id, "verification", "running", "Prepare questions", 30)
         exec_id, t0 = self._start_exec(
             workflow_id,
+            org_id,
             claimant_id,
             self.verification_agent.name,
             f"Generate private verification questions for {lost['name']}",
@@ -436,6 +576,7 @@ class WorkflowOrchestrator:
         claim = self.repo.create_or_get_claim(
             {
                 "id": f"claim-{uuid.uuid4().hex[:12]}",
+                "org_id": org_id,
                 "match_id": match["id"],
                 "lost_id": lost["id"],
                 "found_id": found["id"],
@@ -458,7 +599,7 @@ class WorkflowOrchestrator:
             retry_status=prep.retry_status,
             task=f"Prepared {len(claim['questions'])} private verification questions",
         )
-        self._upsert_workflow(workflow_id, claimant_id, "verification", "succeeded", "Awaiting claimant answers", 60)
+        self._upsert_workflow(workflow_id, org_id, claimant_id, "verification", "succeeded", "Awaiting claimant answers", 60)
         return claim
 
     async def submit_claim(
@@ -473,16 +614,18 @@ class WorkflowOrchestrator:
         if not lost or not found:
             raise KeyError("Linked reports not found")
 
+        org_id = claim.get("org_id", lost.get("org_id", "org-default"))
         workflow_id = f"wf-claim-{claim['match_id']}"
-        self._upsert_workflow(workflow_id, claim["claimant_id"], "verification", "running", "Evaluate evidence", 75)
+        self._upsert_workflow(workflow_id, org_id, claim["claimant_id"], "verification", "running", "Evaluate evidence", 75)
 
         proof_key = claim.get("proof_key")
         if processed_proof is not None:
-            proof_key = f"proofs/claims/{claim['id']}{processed_proof.extension}"
+            proof_key = f"proofs/{org_id}/claims/{claim['id']}{processed_proof.extension}"
             self.media.put_object(proof_key, processed_proof.content, processed_proof.mime_type)
 
         exec_id, t0 = self._start_exec(
             workflow_id,
+            org_id,
             claim["claimant_id"],
             self.verification_agent.name,
             f"Evaluate submitted evidence for {claim['item_name']}",
@@ -532,12 +675,12 @@ class WorkflowOrchestrator:
             metadata={"suspicious": eval_out.is_suspicious},
         )
 
-        # Update match status to under_review and advance recovery timeline
         self.repo.update_match(claim["match_id"], {"status": "under_review", "updated_at": now})
         self.recovery_agent.mark_verification_submitted(claim["match_id"], now)
 
         self.notification_agent.run(
             NotificationInput(
+                org_id=org_id,
                 user_id=claim["claimant_id"],
                 kind="verification",
                 title="Ownership verification submitted",
@@ -546,7 +689,7 @@ class WorkflowOrchestrator:
                 dedupe_key=f"claim-sub:{claim['id']}",
             )
         )
-        self._upsert_workflow(workflow_id, claim["claimant_id"], "verification", "succeeded", "Submitted for review", 90)
+        self._upsert_workflow(workflow_id, org_id, claim["claimant_id"], "verification", "succeeded", "Submitted for review", 90)
         return updated_claim
 
     def admin_decide_claim(
@@ -557,6 +700,7 @@ class WorkflowOrchestrator:
         expected_updated_at: str,
         reviewer_id: str,
     ) -> dict[str, Any]:
+        org_id = claim.get("org_id", "org-default")
         workflow_id = f"wf-claim-{claim['match_id']}"
         now = utc_iso()
 
@@ -572,6 +716,7 @@ class WorkflowOrchestrator:
             self.repo.append_audit_log(
                 {
                     "id": f"aud-{uuid.uuid4().hex[:12]}",
+                    "org_id": org_id,
                     "actor_id": reviewer_id,
                     "action": "claim_under_review",
                     "target_type": "claim",
@@ -585,12 +730,11 @@ class WorkflowOrchestrator:
         if action == "clear_flag":
             hist = list(claim["history"])
             hist.append({"label": f"Suspicious flag cleared by {reviewer_id}", "at": now})
-            updated = self.repo.update_claim(
+            return self.repo.update_claim(
                 claim["id"],
                 {"is_suspicious": False, "suspicion_reason": "", "updated_at": now, "history": hist},
                 expected_updated_at=expected_updated_at,
             )
-            return updated
 
         if action == "reject":
             hist = list(claim["history"])
@@ -603,6 +747,7 @@ class WorkflowOrchestrator:
             )
             self.notification_agent.run(
                 NotificationInput(
+                    org_id=org_id,
                     user_id=claim["claimant_id"],
                     kind="verification",
                     title=f"Claim update for {claim['item_name']}",
@@ -614,6 +759,7 @@ class WorkflowOrchestrator:
             self.repo.append_audit_log(
                 {
                     "id": f"aud-{uuid.uuid4().hex[:12]}",
+                    "org_id": org_id,
                     "actor_id": reviewer_id,
                     "action": "claim_rejected",
                     "target_type": "claim",
@@ -627,6 +773,7 @@ class WorkflowOrchestrator:
         if action == "approve":
             exec_rec, t_rec = self._start_exec(
                 workflow_id,
+                org_id,
                 claim["claimant_id"],
                 self.recovery_agent.name,
                 f"Approve claim and issue single-use handover code for {claim['item_name']}",
@@ -646,6 +793,7 @@ class WorkflowOrchestrator:
             )
             self.notification_agent.run(
                 NotificationInput(
+                    org_id=org_id,
                     user_id=claim["claimant_id"],
                     kind="recovery",
                     title=f"Claim approved · Handover ready for {claim['item_name']}",
@@ -657,6 +805,7 @@ class WorkflowOrchestrator:
             for rej_uid in out.rejected_claimants:
                 self.notification_agent.run(
                     NotificationInput(
+                        org_id=org_id,
                         user_id=rej_uid,
                         kind="verification",
                         title=f"Claim closed for {claim['item_name']}",
@@ -668,6 +817,7 @@ class WorkflowOrchestrator:
             self.repo.append_audit_log(
                 {
                     "id": f"aud-{uuid.uuid4().hex[:12]}",
+                    "org_id": org_id,
                     "actor_id": reviewer_id,
                     "action": "claim_approved",
                     "target_type": "claim",
@@ -676,7 +826,7 @@ class WorkflowOrchestrator:
                     "at": now,
                 }
             )
-            self._upsert_workflow(workflow_id, claim["claimant_id"], "verification", "succeeded", "Handover ready", 100)
+            self._upsert_workflow(workflow_id, org_id, claim["claimant_id"], "verification", "succeeded", "Handover ready", 100)
             assert out.claim is not None
             return out.claim
 
@@ -690,9 +840,11 @@ class WorkflowOrchestrator:
         redeemer_id: str,
         expected_updated_at: Optional[str] = None,
     ) -> dict[str, Any]:
+        org_id = recovery.get("org_id", "org-default")
         workflow_id = f"wf-claim-{recovery['match_id']}"
         exec_id, t0 = self._start_exec(
             workflow_id,
+            org_id,
             recovery["claimant_id"],
             self.recovery_agent.name,
             f"Validate handover code and complete return for {recovery['item_name']}",
@@ -724,6 +876,7 @@ class WorkflowOrchestrator:
         now = utc_iso()
         self.notification_agent.run(
             NotificationInput(
+                org_id=org_id,
                 user_id=recovery["claimant_id"],
                 kind="recovery",
                 title=f"Item returned · {recovery['item_name']}",
@@ -735,6 +888,7 @@ class WorkflowOrchestrator:
         if recovery["finder_id"] != recovery["claimant_id"]:
             self.notification_agent.run(
                 NotificationInput(
+                    org_id=org_id,
                     user_id=recovery["finder_id"],
                     kind="recovery",
                     title=f"Item returned · {recovery['item_name']}",
@@ -746,6 +900,7 @@ class WorkflowOrchestrator:
         self.repo.append_audit_log(
             {
                 "id": f"aud-{uuid.uuid4().hex[:12]}",
+                "org_id": org_id,
                 "actor_id": redeemer_id,
                 "action": "handover_redeemed",
                 "target_type": "recovery",
