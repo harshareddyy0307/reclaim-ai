@@ -33,12 +33,12 @@
 ## 3. Efficiency — Verified
 
 - **Implemented**: Indexed SQLite queries, bounded match candidate retrieval (`MATCH_CANDIDATE_LIMIT=50`), 12-item pagination across all collection endpoints, Pillow resizing (`<= 1600px`), reusable `visual_features` (`dhash` + 64-bin colour histogram), SHA-256 `ai_cache` preventing redundant Gemini calls, bounded timeouts (`15s`) and retries (`max 2`).
-- **Benchmark**: `test_matching_and_api_latency_benchmark` verified seeding 30 candidates + matching intake completed under `2000 ms` and `GET /api/matches` completed under `500 ms`.
+- **Benchmark**: `test_matching_and_api_latency_benchmark` verified bounded matching intake under `2000 ms` and `GET /api/matches` under `500 ms`. Standalone 50-candidate benchmark measured `232.16 ms` for lost-report intake + 50-candidate matching and `8.43 ms` for `GET /api/matches` (50 matches returned).
 - **Remaining Limitation**: Rate limiter is in-memory per Cloud Run container instance; multi-instance strict global rate limiting would require Redis/Memorystore if scaled horizontally under heavy abuse.
 
 ## 4. Testing — Verified
 
-- **Backend**: `31 passed, 0 failed` (`18.85s`) with **90%** line coverage across `app/` (excluding `firestore_repo.py`).
+- **Backend**: `31 passed, 0 failed` (`12.86s`) with **90%** line coverage across `app/` (excluding `firestore_repo.py`).
 - **Frontend**: `10 passed` Vitest unit/a11y tests + `16` real-browser demo/boundary `axe-core` audits (`tests/browser.mjs`) + `9` integrated full-stack Playwright E2E `axe-core` audits (`tests/e2e_fullstack.mjs`).
 - **Defects Found & Fixed During Audit**:
   1. `test_concurrent_claim_approvals_enforces_optimistic_lock` exposed a test fixture lifespan-close race (`with TestClient(app)` closing the shared SQLite connection from a worker thread); fixed in test helper.

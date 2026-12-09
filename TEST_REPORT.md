@@ -6,7 +6,7 @@ All tests below were executed directly against the current repository state afte
 
 | Suite | Command | Scope | Result |
 | --- | --- | --- | --- |
-| Backend Pytest + Coverage | `.\.venv\Scripts\python.exe -m pytest -v --cov=app --cov-report=term-missing` (in `backend/`) | Unit, security, concurrency, Gemini resilience, matching, media, benchmark, API integration | **31 passed, 0 failed** (`18.85s`) |
+| Backend Pytest + Coverage | `.\.venv\Scripts\python.exe -m pytest -v --cov=app --cov-report=term-missing` (in `backend/`) | Unit, security, concurrency, Gemini resilience, matching, media, benchmark, API integration | **31 passed, 0 failed** (`12.86s`) |
 | Backend Code Coverage | `pytest-cov` (`source = ["app"]`, excluding `app/storage/firestore_repo.py`) | 2,901 statements across 27 modules | **90%** total coverage |
 | Frontend Unit & A11y | `npm test` (in `frontend/`) | Vitest + Testing Library + `axe-core` | **10 passed, 0 failed** (`2.39s`) |
 | Frontend Lint & Types | `npm run lint`, `npm run format:check`, `npm run build` | ESLint, Prettier, TypeScript `tsc --noEmit`, Vite production bundle | **0 errors** |
@@ -52,7 +52,7 @@ All tests below were executed directly against the current repository state afte
   - All 7 admin sections + `/api/admin/statistics`, stale `expectedUpdatedAt` `409` rejection, archived report media privacy, SPA fallback vs JSON 404 on `/api/*`.
   - Form login POST with CSRF cookie, mocked Firebase ID token verification, `clear_flag`, `under_review`, `reject`, `open_dispute`, `resolve_dispute`, and `LocalMediaStorage` path-traversal rejection.
 - **Performance Benchmark (`tests/test_benchmark.py` — 1 test)**:
-  - Seeded 30 Electronics found reports, verified bounded candidate matching + intake (`< 2000 ms`) and `GET /api/matches` read (`< 500 ms`).
+  - Seeded 30 Electronics found reports, verified bounded candidate matching + intake (`< 2000 ms`) and `GET /api/matches` read (`< 500 ms`). Standalone 50-candidate benchmark measured `232.16 ms` intake+matching and `8.43 ms` `GET /api/matches`.
 
 ---
 
