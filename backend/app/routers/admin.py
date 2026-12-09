@@ -80,7 +80,7 @@ def _claim_actions(c: dict[str, Any], suspicious_view: bool = False) -> list[Adm
         acts: list[AdminActionItem] = []
         if c.get("is_suspicious"):
             acts.append(AdminActionItem(id="clear_flag", label="Clear flag"))
-        if c["status"] in ("pending", "submitted", "under_review"):
+        if c["status"] in ("pending", "needs_more_info", "submitted", "under_review"):
             acts.append(AdminActionItem(id="reject", label="Reject claim"))
         return acts
     if c["status"] == "submitted":

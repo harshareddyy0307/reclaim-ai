@@ -76,7 +76,11 @@ def enforce_rate_limit(
     use_mutation_limit: bool = False,
     use_auth_limit: bool = False,
 ):
-    def _dep(request: Request, settings: Settings = Depends(get_app_settings)) -> None:
+    def _dep(
+        request: Request,
+        settings: Settings = Depends(get_app_settings),
+        repo: Repository = Depends(get_repo),
+    ) -> None:
         if limit is not None:
             max_req = limit
         elif use_auth_limit:
@@ -86,7 +90,10 @@ def enforce_rate_limit(
         else:
             max_req = settings.rate_limit_default_rpm
         key = f"{bucket}:{client_ip(request)}"
-        allowed, retry_after = rate_limiter.check(key, max_req, settings.rate_limit_window_seconds)
+        if settings.rate_limit_backend == "database" and hasattr(repo, "check_rate_limit"):
+            allowed, retry_after = repo.check_rate_limit(key, max_req, settings.rate_limit_window_seconds)
+        else:
+            allowed, retry_after = rate_limiter.check(key, max_req, settings.rate_limit_window_seconds)
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

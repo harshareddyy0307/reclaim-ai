@@ -114,6 +114,7 @@ class GeminiService:
                 user_id,
                 self.settings.daily_ai_quota_per_user,
                 self.settings.daily_ai_quota_global,
+                repo=self.repo,
             )
             if not allowed:
                 return GeminiCallResult(
@@ -402,6 +403,7 @@ class GeminiService:
                 user_id,
                 self.settings.daily_ai_quota_per_user,
                 self.settings.daily_ai_quota_global,
+                repo=self.repo,
             )
             if not allowed:
                 return GeminiCallResult(

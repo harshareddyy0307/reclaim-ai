@@ -71,6 +71,7 @@ function PrivacyPanel({
   const deleteAct = useAction();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [notice, setNotice] = useState("");
 
   function downloadExport(data: unknown) {
@@ -155,6 +156,7 @@ function PrivacyPanel({
           className="btn"
           onClick={() => {
             setConfirmText("");
+            setConfirmPassword("");
             setConfirmOpen(true);
           }}
         >
@@ -186,6 +188,16 @@ function PrivacyPanel({
               placeholder="DELETE"
             />
           </label>
+          <label>
+            Current password (optional)
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Enter password to verify local account"
+            />
+          </label>
           {deleteAct.error && <Problem error={new Error(deleteAct.error)} />}
           <div className="action-row">
             <button
@@ -208,7 +220,12 @@ function PrivacyPanel({
                   (s) =>
                     post(
                       "/privacy/delete-account",
-                      { confirmation: confirmText.trim() },
+                      confirmPassword
+                        ? {
+                            confirmation: confirmText.trim(),
+                            password: confirmPassword,
+                          }
+                        : { confirmation: confirmText.trim() },
                       s,
                     ),
                   () => navigate("/signin", { replace: true }),

@@ -116,19 +116,23 @@ function Comparison({ m, detail }: { m: Match; detail: boolean }) {
             Compare reports
           </Link>
         )}
-        <button
-          className="btn primary"
-          disabled={action.pending}
-          onClick={() =>
-            action.run(
-              (s) => post<OwnershipClaim>("/claims", { matchId: m.id }, s),
-              (c) => nav("/app/claims/" + encodeURIComponent(c.id)),
-            )
-          }
-        >
-          <ShieldCheck size={16} />
-          Verify ownership
-        </button>
+        {m.status === "closed" ? (
+          <Status>Match resolved</Status>
+        ) : (
+          <button
+            className="btn primary"
+            disabled={action.pending}
+            onClick={() =>
+              action.run(
+                (s) => post<OwnershipClaim>("/claims", { matchId: m.id }, s),
+                (c) => nav("/app/claims/" + encodeURIComponent(c.id)),
+              )
+            }
+          >
+            <ShieldCheck size={16} />
+            Verify ownership
+          </button>
+        )}
       </div>
       {action.error && <Problem error={new Error(action.error)} />}
     </article>

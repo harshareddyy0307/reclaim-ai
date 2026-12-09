@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     # Handover & Rate Limiting
     handover_code_ttl_hours: int = 72
     handover_max_attempts: int = 5
+    rate_limit_backend: Literal["memory", "database"] = "memory"
     rate_limit_window_seconds: int = 60
     rate_limit_default_rpm: int = 120
     rate_limit_auth_rpm: int = 20

@@ -35,4 +35,7 @@ test-results/
 !frontend/.env.example
 *service-account*.json
 *firebase-adminsdk*.json
+*.pem
+*.key
+backups/
 .DS_Store

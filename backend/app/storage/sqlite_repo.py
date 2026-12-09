@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -280,6 +281,21 @@ class SQLiteRepository:
             details_json TEXT NOT NULL,
             at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS daily_ai_quotas (
+            date_str TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (date_str, scope_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+            bucket_key TEXT NOT NULL,
+            window_slot INTEGER NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (bucket_key, window_slot)
+        );
         """
         with self._lock:
             self._conn.executescript(ddl)
@@ -312,6 +328,8 @@ class SQLiteRepository:
                 CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(org_id, user_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_reports_dup ON reports(org_id, user_id, kind, name_norm, date);
                 CREATE INDEX IF NOT EXISTS idx_matches_users ON matches(org_id, lost_user_id, found_user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_matches_reports ON matches(org_id, lost_id, found_id);
+                CREATE INDEX IF NOT EXISTS idx_notif_user_report ON notifications(org_id, user_id, report_id);
                 CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims(org_id, claimant_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(org_id, status, is_suspicious, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_recoveries_users ON recoveries(org_id, claimant_id, finder_id, updated_at DESC);
@@ -2136,6 +2154,108 @@ class SQLiteRepository:
                     for hr in heat_rows
                 ],
             }
+
+    def user_has_report_access(self, org_id: str, user_id: str, report_id: str) -> bool:
+        """Check via indexed lookup whether user participates in a match or notification for this report."""
+        with self._lock:
+            match_hit = self._conn.execute(
+                """
+                SELECT 1 FROM matches
+                WHERE org_id = ? AND (lost_id = ? OR found_id = ?) AND (lost_user_id = ? OR found_user_id = ?)
+                LIMIT 1
+                """,
+                (org_id, report_id, report_id, user_id, user_id),
+            ).fetchone()
+            if match_hit is not None:
+                return True
+            notif_hit = self._conn.execute(
+                """
+                SELECT 1 FROM notifications
+                WHERE org_id = ? AND user_id = ? AND report_id = ?
+                LIMIT 1
+                """,
+                (org_id, user_id, report_id),
+            ).fetchone()
+            return notif_hit is not None
+
+    def consume_ai_quota(self, date_str: str, user_id: str, per_user_limit: int, global_limit: int) -> tuple[bool, str]:
+        """Atomically enforce persistent daily global and per-user AI budgets."""
+        user_scope = f"user:{user_id}"
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                g_row = self._conn.execute(
+                    "SELECT count FROM daily_ai_quotas WHERE date_str = ? AND scope_key = '__global__'",
+                    (date_str,),
+                ).fetchone()
+                g_cnt = int(g_row["count"]) if g_row else 0
+                if g_cnt >= global_limit:
+                    self._conn.execute("ROLLBACK")
+                    return False, "Global daily AI processing budget reached. Enter item details manually."
+
+                u_row = self._conn.execute(
+                    "SELECT count FROM daily_ai_quotas WHERE date_str = ? AND scope_key = ?",
+                    (date_str, user_scope),
+                ).fetchone()
+                u_cnt = int(u_row["count"]) if u_row else 0
+                if u_cnt >= per_user_limit:
+                    self._conn.execute("ROLLBACK")
+                    return False, "Daily per-user AI analysis quota reached. Enter item details manually."
+
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_ai_quotas (date_str, scope_key, count) VALUES (?, '__global__', 1)
+                    ON CONFLICT(date_str, scope_key) DO UPDATE SET count = count + 1
+                    """,
+                    (date_str,),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_ai_quotas (date_str, scope_key, count) VALUES (?, ?, 1)
+                    ON CONFLICT(date_str, scope_key) DO UPDATE SET count = count + 1
+                    """,
+                    (date_str, user_scope),
+                )
+                self._conn.execute("COMMIT")
+                return True, ""
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def check_rate_limit(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+        """Atomically enforce fixed-window rate limits in SQLite across worker processes."""
+        if limit <= 0:
+            return False, max(1, window_seconds)
+        win = max(1, int(window_seconds))
+        now_ts = int(time.time())
+        slot = now_ts // win
+        exp_ts = (slot + 1) * win
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM rate_limit_buckets WHERE expires_at < ?", (now_ts,))
+                row = self._conn.execute(
+                    "SELECT count FROM rate_limit_buckets WHERE bucket_key = ? AND window_slot = ?",
+                    (key, slot),
+                ).fetchone()
+                cur = int(row["count"]) if row else 0
+                if cur >= limit:
+                    retry_after = max(1, exp_ts - now_ts)
+                    self._conn.execute("COMMIT")
+                    return False, retry_after
+                self._conn.execute(
+                    """
+                    INSERT INTO rate_limit_buckets (bucket_key, window_slot, count, expires_at)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(bucket_key, window_slot) DO UPDATE SET count = count + 1
+                    """,
+                    (key, slot, exp_ts),
+                )
+                self._conn.execute("COMMIT")
+                return True, 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:
         """Enforce organization data retention policy and return summary + media keys to purge."""

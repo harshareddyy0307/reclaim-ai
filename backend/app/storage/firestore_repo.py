@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -608,13 +609,14 @@ class FirestoreRepository:
 
         @firestore.transactional
         def _tx(transaction: firestore.Transaction) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+            # Firestore transactions require ALL reads before ANY writes.
             snap = claim_ref.get(transaction=transaction)
             if not snap.exists:
                 raise KeyError(claim_id)
             cur = snap.to_dict() or {}
             if cur.get("updated_at") != expected_updated_at:
                 raise ConflictError("Claim record changed. Refresh and retry.")
-            if cur.get("status") not in ("submitted", "under_review"):
+            if cur.get("status") not in ("submitted", "under_review", "needs_more_info"):
                 raise ConflictError(f"Claim cannot be approved from status '{cur.get('status')}'.")
 
             competing_docs = list(self._col("claims").where("found_id", "==", cur["found_id"]).stream())
@@ -623,6 +625,17 @@ class FirestoreRepository:
                 if cdata.get("id") != claim_id and cdata.get("status") == "approved":
                     raise ConflictError("Another claim for this item has already been approved.")
 
+            match_ref = self._col("matches").document(cur["match_id"])
+            msnap = match_ref.get(transaction=transaction)
+            report_snaps: list[tuple[Any, dict[str, Any]]] = []
+            for rep_id in (cur["lost_id"], cur["found_id"]):
+                rref = self._col("reports").document(rep_id)
+                rsnap = rref.get(transaction=transaction)
+                if rsnap.exists:
+                    report_snaps.append((rref, rsnap.to_dict() or {}))
+            existing_rec_docs = list(self._col("recoveries").where("match_id", "==", recovery["match_id"]).limit(1).stream())
+
+            # All writes below
             history = list(cur.get("history", []))
             history.append({"label": f"Claim approved by reviewer {reviewer_id}", "at": approved_at})
             updated_claim = {
@@ -637,7 +650,7 @@ class FirestoreRepository:
             rejected_claimants: list[str] = []
             for cd in competing_docs:
                 cdata = cd.to_dict() or {}
-                if cdata.get("id") != claim_id and cdata.get("status") in ("pending", "submitted", "under_review"):
+                if cdata.get("id") != claim_id and cdata.get("status") in ("pending", "needs_more_info", "submitted", "under_review"):
                     chist = list(cdata.get("history", []))
                     chist.append({"label": "Closed: another verified claim approved", "at": approved_at})
                     transaction.set(
@@ -646,25 +659,17 @@ class FirestoreRepository:
                     )
                     rejected_claimants.append(cdata["claimant_id"])
 
-            match_ref = self._col("matches").document(cur["match_id"])
-            msnap = match_ref.get(transaction=transaction)
             if msnap.exists:
                 mdata = msnap.to_dict() or {}
                 transaction.set(match_ref, {**mdata, "status": "closed", "updated_at": approved_at})
 
-            for rep_id in (cur["lost_id"], cur["found_id"]):
-                rref = self._col("reports").document(rep_id)
-                rsnap = rref.get(transaction=transaction)
-                if rsnap.exists:
-                    rdata = rsnap.to_dict() or {}
-                    tl = list(rdata.get("timeline", []))
-                    tl.append({"label": "Ownership approved · Handover ready", "at": approved_at})
-                    transaction.set(
-                        rref,
-                        {**rdata, "status": "recovery_pending", "timeline": tl, "updated_at": approved_at},
-                    )
-
-            existing_rec_docs = list(self._col("recoveries").where("match_id", "==", recovery["match_id"]).limit(1).stream())
+            for rref, rdata in report_snaps:
+                tl = list(rdata.get("timeline", []))
+                tl.append({"label": "Ownership approved · Handover ready", "at": approved_at})
+                transaction.set(
+                    rref,
+                    {**rdata, "status": "recovery_pending", "timeline": tl, "updated_at": approved_at},
+                )
             if existing_rec_docs:
                 er_ref = existing_rec_docs[0].reference
                 er_data = existing_rec_docs[0].to_dict() or {}
@@ -826,6 +831,7 @@ class FirestoreRepository:
 
         @firestore.transactional
         def _tx(transaction: firestore.Transaction) -> dict[str, Any]:
+            # All reads before any writes
             snap = ref.get(transaction=transaction)
             if not snap.exists:
                 raise KeyError(recovery_id)
@@ -836,6 +842,13 @@ class FirestoreRepository:
                 raise ConflictError("Handover code has already been redeemed.")
             if cur.get("collection_status") != "Handover ready":
                 raise ConflictError("Recovery is not in a handover-ready state.")
+
+            report_snaps: list[tuple[Any, dict[str, Any]]] = []
+            for rep_id in (cur["lost_id"], cur["found_id"]):
+                rref = self._col("reports").document(rep_id)
+                rsnap = rref.get(transaction=transaction)
+                if rsnap.exists:
+                    report_snaps.append((rref, rsnap.to_dict() or {}))
 
             events = list(cur.get("events", []))
             if not any(e.get("label") == "Item returned" for e in events):
@@ -851,14 +864,10 @@ class FirestoreRepository:
             }
             transaction.set(ref, updated)
 
-            for rep_id in (cur["lost_id"], cur["found_id"]):
-                rref = self._col("reports").document(rep_id)
-                rsnap = rref.get(transaction=transaction)
-                if rsnap.exists:
-                    rdata = rsnap.to_dict() or {}
-                    tl = list(rdata.get("timeline", []))
-                    tl.append({"label": f"Item returned · Verified by {redeemer_id}", "at": redeemed_at})
-                    transaction.set(rref, {**rdata, "status": "returned", "timeline": tl, "updated_at": redeemed_at})
+            for rref, rdata in report_snaps:
+                tl = list(rdata.get("timeline", []))
+                tl.append({"label": f"Item returned · Verified by {redeemer_id}", "at": redeemed_at})
+                transaction.set(rref, {**rdata, "status": "returned", "timeline": tl, "updated_at": redeemed_at})
             return updated
 
         return _tx(self._db.transaction())
@@ -1046,6 +1055,70 @@ class FirestoreRepository:
             "avgAgentProcessingMs": None,
             "locationHeatmap": heat_list,
         }
+
+    def user_has_report_access(self, org_id: str, user_id: str, report_id: str) -> bool:
+        for field in ("lost_id", "found_id"):
+            docs = (
+                self._col("matches")
+                .where("org_id", "==", org_id)
+                .where(field, "==", report_id)
+                .limit(20)
+                .stream()
+            )
+            for doc in docs:
+                d = doc.to_dict() or {}
+                if user_id in (d.get("lost_user_id"), d.get("found_user_id")):
+                    return True
+        notifs = list(
+            self._col("notifications")
+            .where("org_id", "==", org_id)
+            .where("user_id", "==", user_id)
+            .where("report_id", "==", report_id)
+            .limit(1)
+            .stream()
+        )
+        return len(notifs) > 0
+
+    def consume_ai_quota(self, date_str: str, user_id: str, per_user_limit: int, global_limit: int) -> tuple[bool, str]:
+        g_ref = self._col("daily_ai_quotas").document(f"{date_str}:__global__")
+        u_ref = self._col("daily_ai_quotas").document(f"{date_str}:user:{user_id}")
+
+        @firestore.transactional
+        def _tx(transaction: firestore.Transaction) -> tuple[bool, str]:
+            g_snap = g_ref.get(transaction=transaction)
+            u_snap = u_ref.get(transaction=transaction)
+            g_cnt = int((g_snap.to_dict() or {}).get("count", 0)) if g_snap.exists else 0
+            u_cnt = int((u_snap.to_dict() or {}).get("count", 0)) if u_snap.exists else 0
+            if g_cnt >= global_limit:
+                return False, "Global daily AI processing budget reached. Enter item details manually."
+            if u_cnt >= per_user_limit:
+                return False, "Daily per-user AI analysis quota reached. Enter item details manually."
+            transaction.set(g_ref, {"date_str": date_str, "scope_key": "__global__", "count": g_cnt + 1})
+            transaction.set(u_ref, {"date_str": date_str, "scope_key": f"user:{user_id}", "count": u_cnt + 1})
+            return True, ""
+
+        return _tx(self._db.transaction())
+
+    def check_rate_limit(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+        if limit <= 0:
+            return False, max(1, window_seconds)
+        win = max(1, int(window_seconds))
+        now_ts = int(time.time())
+        slot = now_ts // win
+        exp_ts = (slot + 1) * win
+        safe_key = key.replace("/", "_")
+        ref = self._col("rate_limit_buckets").document(f"{safe_key}:{slot}")
+
+        @firestore.transactional
+        def _tx(transaction: firestore.Transaction) -> tuple[bool, int]:
+            snap = ref.get(transaction=transaction)
+            cur = int((snap.to_dict() or {}).get("count", 0)) if snap.exists else 0
+            if cur >= limit:
+                return False, max(1, exp_ts - now_ts)
+            transaction.set(ref, {"bucket_key": key, "window_slot": slot, "count": cur + 1, "expires_at": exp_ts})
+            return True, 0
+
+        return _tx(self._db.transaction())
 
     def run_retention_sweep(self, org_id: str, retention_days: int, now_iso: str) -> tuple[dict[str, int], list[str]]:
         now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))

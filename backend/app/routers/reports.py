@@ -131,14 +131,8 @@ def get_report(
 
     authorized = report["user_id"] == user.id or user.role == "admin"
     if not authorized:
-        # Also authorize if user participates in a match or notification referencing this report
-        matches, _ = repo.list_matches(org_id=user.orgId, user_id=user.id, page=1, page_size=1000)
-        if any(m["lost_id"] == report_id or m["found_id"] == report_id for m in matches):
-            authorized = True
-    if not authorized:
-        notes, _ = repo.list_notifications(user_id=user.id, page=1, page_size=1000)
-        if any(n["report_id"] == report_id for n in notes):
-            authorized = True
+        # O(1) indexed authorization lookup for participating matches or notifications
+        authorized = repo.user_has_report_access(user.orgId, user.id, report_id)
 
     if not authorized:
         raise HTTPException(

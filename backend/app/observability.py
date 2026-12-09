@@ -126,8 +126,23 @@ class OperationalMetrics:
         with self._lock:
             self.retention_sweeps_total += 1
 
-    def consume_ai_quota(self, user_id: str, per_user_limit: int, global_limit: int) -> tuple[bool, str]:
+    def consume_ai_quota(
+        self,
+        user_id: str,
+        per_user_limit: int,
+        global_limit: int,
+        repo: Any = None,
+    ) -> tuple[bool, str]:
         """Enforce daily per-user and global AI budget before live Gemini calls."""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if repo is not None and hasattr(repo, "consume_ai_quota"):
+            allowed, msg = repo.consume_ai_quota(today, user_id, per_user_limit, global_limit)
+            with self._lock:
+                self._roll_day_locked()
+                if allowed:
+                    self._daily_global_ai += 1
+                    self._daily_user_ai[user_id] += 1
+            return allowed, msg
         with self._lock:
             self._roll_day_locked()
             if self._daily_global_ai >= global_limit:

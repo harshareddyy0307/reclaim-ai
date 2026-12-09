@@ -183,6 +183,7 @@ def login_page(
     csrf_token = secrets.token_urlsafe(24)
 
     if settings.auth_mode == "firebase" and settings.firebase_web_api_key:
+        script_nonce = secrets.token_urlsafe(16)
         fb_config = {
             "apiKey": settings.firebase_web_api_key,
             "authDomain": settings.firebase_auth_domain or f"{settings.firebase_project_id}.firebaseapp.com",
@@ -219,7 +220,7 @@ def login_page(
     </form>
     <div id="err" class="err" role="alert"></div>
   </main>
-  <script type="module">
+  <script type="module" nonce="{script_nonce}">
     import {{ initializeApp }} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
     import {{ getAuth, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword }} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
     const app = initializeApp({fb_config_json});
@@ -257,8 +258,8 @@ def login_page(
         resp = HTMLResponse(html_body)
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["Content-Security-Policy"] = (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline' https://www.gstatic.com/firebasejs/; "
+            f"default-src 'self'; style-src 'self' 'unsafe-inline'; "
+            f"script-src 'self' 'nonce-{script_nonce}' https://www.gstatic.com/firebasejs/; "
             "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com; "
             "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
