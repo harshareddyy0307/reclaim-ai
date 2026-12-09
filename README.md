@@ -4,13 +4,24 @@ An AI-powered, multi-organization Lost & Found platform that connects lost-item 
 
 ---
 
+## Chosen Vertical
+
+**The Lost & Found Detective** (Multi-Organization Campus & Venue Property Recovery Assistant)
+
 ## Problem Statement
 
 Campus and enterprise Lost & Found desks rely on fragmented spreadsheets, manual matching, and unverified collection claims. Legitimate owners struggle to locate lost belongings across venues and languages, while administrators lack automated fraud screening, private ownership verification, and secure single-use handover tracking.
 
-## Proposed Solution
+## Approach, Logic & Proposed Solution
 
-ReclaimAI provides a single-deployable FastAPI + React/TypeScript web application powered by Google Gemini multimodal AI, deterministic fallback intelligence, strict tenant isolation, explainable multimodal scoring, adaptive ownership verification, and cryptographically signed QR/manual handover codes.
+ReclaimAI provides a single-deployable FastAPI + React/TypeScript web application powered by Google Gemini multimodal AI, deterministic fallback intelligence, strict tenant isolation, explainable multimodal scoring (`35%` visual similarity, `30%` description similarity, `20%` location compatibility, `15%` timestamp compatibility, redistributed proportionally when images are absent), adaptive ownership verification, fraud risk scoring, and cryptographically signed QR/manual handover codes. High similarity or AI scores never auto-approve ownership; authorized human review is always enforced before item handover.
+
+## Assumptions Made
+
+- **Human-in-the-Loop Verification**: Heuristic match scores and AI evaluations assist decision-making and never grant autonomous claim approval or item release.
+- **Tenant Boundary**: Users, reports, matches, claims, notifications, recoveries, and admin views are scoped strictly by organization (`org_id`).
+- **Production Infrastructure**: Local/dev runs use SQLite + local private media storage; multi-instance serverless deployments (Vercel / Cloud Run) assume external Firestore, Google Cloud Storage, Firebase Authentication, and a live `GEMINI_API_KEY` are configured via server-side environment variables.
+- **Synthetic Evaluation Scope**: The 10-pair synthetic benchmark validates deterministic matching logic and edge-case regressions rather than claiming generalization over unseen live distributions.
 
 ---
 
